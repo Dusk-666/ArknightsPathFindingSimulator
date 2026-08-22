@@ -1,11 +1,15 @@
+import javax.swing.AbstractAction;
+import javax.swing.ActionMap;
 import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.ButtonGroup;
 import javax.swing.Icon;
+import javax.swing.InputMap;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JComponent;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -16,16 +20,20 @@ import javax.swing.JSpinner;
 import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.JToolBar;
+import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.SpinnerNumberModel;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
-import javax.swing.Timer;
+import javax.swing.border.Border;
+import javax.swing.border.CompoundBorder;
 import javax.swing.border.EmptyBorder;
+import javax.swing.border.LineBorder;
 import javax.swing.border.TitledBorder;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
+import java.awt.Container;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -35,11 +43,14 @@ import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.GridLayout;
 import java.awt.Insets;
-import java.awt.Point;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.prefs.Preferences;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -47,16 +58,17 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Swing workbench. SimulationSession remains the only UI-to-core adapter. */
 public final class SimulatorWorkbench extends JFrame {
-    private static final Color WINDOW_BACKGROUND = new Color(242, 246, 243);
-    private static final Color PANEL_BACKGROUND = new Color(250, 252, 250);
-    private static final Color BORDER = new Color(196, 207, 200);
-    private static final Color VALUE = new Color(31, 48, 41);
+    private UiTheme theme = loadTheme();
+    private Color WINDOW_BACKGROUND = theme.windowBackground();
+    private Color PANEL_BACKGROUND = theme.panelBackground();
+    private Color BORDER = theme.border();
+    private Color VALUE = theme.valueText();
+    private Color LABEL_TEXT = theme.labelText();
 
     private final SimulationSession session = new SimulationSession();
     private final SimulationCanvas canvas = new SimulationCanvas(this::applyEditorTool);
     private final JScrollPane mapScrollPane = new JScrollPane(canvas,
             JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED, JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
-    private final Timer playbackTimer = new Timer(33, event -> advancePlayback());
     private final ExecutorService seekExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "simulation-seek");
         thread.setDaemon(true);
@@ -65,9 +77,12 @@ public final class SimulatorWorkbench extends JFrame {
     private final AtomicLong seekRequest = new AtomicLong();
     private Future<?> pendingSeek;
     private final JToggleButton playButton = new JToggleButton("▶");
+    private final JButton undoButton = iconButton("↶", "撤销上一步场景编辑（Ctrl+Z）");
+    private final JButton redoButton = iconButton("↷", "重做（Ctrl+Y）");
     private final JComboBox<String> playbackRate = new JComboBox<>(new String[]{"1×", "3×", "10×"});
     private final JCheckBox showPathToggle = new JCheckBox("路线图", false);
     private final JCheckBox showTrajectoryToggle = new JCheckBox("实际轨迹", true);
+    private final JCheckBox coordinateToggle = new JCheckBox("坐标", false);
     private final JSlider timelineSlider = new JSlider(0, 0, 0);
     private final JTextField timeInput = new JTextField("0", 10);
     private final JLabel frameValue = valueLabel();
@@ -82,34 +97,98 @@ public final class SimulatorWorkbench extends JFrame {
     private final JLabel nextNodeValue = valueLabel();
     private final JLabel statusValue = valueLabel();
     private final JLabel footerStatus = new JLabel();
+    /** Persistent user-action feedback; frame refreshes never overwrite this channel. */
+    private final JLabel operationStatus = new JLabel();
     private final JLabel sliderFrameValue = new JLabel("帧 0");
     private final JLabel sliderTimeValue = new JLabel("0 / 30 s");
-    private final JSpinner mapWidthSpinner = new JSpinner(new SpinnerNumberModel(12, 2, 64, 1));
-    private final JSpinner mapHeightSpinner = new JSpinner(new SpinnerNumberModel(8, 2, 64, 1));
+    // Bounds match the scenario format: dimensions span the codec's full
+    // range, speed any finite value of at least 0.1, so an imported scenario
+    // is never outside the editor's range (which would dead the step buttons
+    // and clamp on edit).
+    private final JSpinner mapWidthSpinner = new JSpinner(new SpinnerNumberModel(12,
+            ScenarioCodec.MINIMUM_DIMENSION, ScenarioCodec.MAXIMUM_DIMENSION, 1));
+    private final JSpinner mapHeightSpinner = new JSpinner(new SpinnerNumberModel(8,
+            ScenarioCodec.MINIMUM_DIMENSION, ScenarioCodec.MAXIMUM_DIMENSION, 1));
     private final JComboBox<UiMovementMode> movementModeBox = new JComboBox<>(UiMovementMode.values());
-    private final JSpinner speedSpinner = new JSpinner(new SpinnerNumberModel(1.0d, 0.1d, 10.0d, 0.1d));
+    private final JSpinner speedSpinner = cappedEditor(
+            new JSpinner(new SpinnerNumberModel(1.0d, 0.1d, (double) Float.MAX_VALUE, 0.1d)), 5);
     private final JCheckBox diagonalToggle = new JCheckBox("允许斜向连线", true);
+    private final javax.swing.DefaultListModel<String> unitModel = new javax.swing.DefaultListModel<>();
+    private final JList<String> unitList = new JList<>(unitModel);
+    private final JComboBox<UiCheckpointType> checkpointTypeBox = new JComboBox<>(UiCheckpointType.values());
+    // Bounds match the scenario format: seconds is any non-negative finite
+    // float, area any non-negative int, so an imported value is never outside
+    // the editor's range (which would dead the step buttons and clamp on edit).
+    // The editor width is capped separately so a huge maximum never widens it.
+    private final JSpinner checkpointSecondsSpinner = cappedEditor(
+            new JSpinner(new SpinnerNumberModel(1.0d, 0.0d, (double) Float.MAX_VALUE, 0.1d)), 6);
+    private final JSpinner checkpointAreaSpinner = cappedEditor(
+            new JSpinner(new SpinnerNumberModel(1, 0, Integer.MAX_VALUE, 1)), 5);
+    private final JSpinner checkpointXSpinner = coordinateSpinner();
+    private final JSpinner checkpointYSpinner = coordinateSpinner();
+    private final JSpinner spawnXSpinner = coordinateSpinner();
+    private final JSpinner spawnYSpinner = coordinateSpinner();
+    private final JSpinner endpointXSpinner = coordinateSpinner();
+    private final JSpinner endpointYSpinner = coordinateSpinner();
+    private final java.awt.CardLayout routePointEditorCards = new java.awt.CardLayout();
+    private final JPanel routePointEditorSlot = new JPanel(routePointEditorCards);
+    private final JPanel spawnEditorRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+    private final JPanel endpointEditorRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+    private JLabel checkpointCoordLabel;
+    private JPanel checkpointCoordPanel;
+    private final JButton addCheckpointButton = new JButton("添加");
+    private final JSpinner stunSecondsSpinner = narrowSpinner(new JSpinner(new SpinnerNumberModel(1.0d, 0.0d, 60.0d, 0.1d)));
+    private final JSpinner pushXSpinner = narrowSpinner(new JSpinner(new SpinnerNumberModel(0.0d, -10.0d, 10.0d, 0.5d)));
+    private final JSpinner pushYSpinner = narrowSpinner(new JSpinner(new SpinnerNumberModel(0.0d, -10.0d, 10.0d, 0.5d)));
+    private final JSpinner pushSecondsSpinner = narrowSpinner(new JSpinner(new SpinnerNumberModel(0.5d, 0.0d, 10.0d, 0.1d)));
+    private final JToggleButton bindToggle = new JToggleButton("束缚");
     private final javax.swing.DefaultListModel<String> checkpointModel = new javax.swing.DefaultListModel<>();
     private final JList<String> checkpointList = new JList<>(checkpointModel);
+    private final ViewportCamera camera = new ViewportCamera(mapScrollPane, canvas, zoomValue);
+    private final PlaybackController playback = new PlaybackController(
+            session, playButton, playbackRate, operationStatus, this::refresh);
+    private final ScenarioFiles scenarioFiles = new ScenarioFiles(session, this, operationStatus, () -> {
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
+        camera.requestFit();
+    });
+    private final JButton themeToggleButton = iconButton(theme == UiTheme.DARK ? "☀" : "☾",
+            "切换夜间/日间模式");
 
     private EditorTool selectedTool = EditorTool.OPEN;
     private boolean refreshing;
-    private boolean initialMapFitPending = true;
-    private int lastViewportWidth;
-    private int lastViewportHeight;
 
     public SimulatorWorkbench() {
         super("寻路模拟器");
-        playbackTimer.setCoalesce(true);
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
         setMinimumSize(new Dimension(800, 560));
         setPreferredSize(new Dimension(1180, 760));
         setContentPane(createContent());
         canvas.setShowPath(false);
-        canvas.setZoomChangeListener(this::refreshZoomLabel);
+        canvas.setTheme(theme);
+        mapScrollPane.getViewport().setBackground(theme.canvasBackground());
+        // Startup in dark mode: the L&F built the input controls light, so remap once.
+        if (theme == UiTheme.DARK) {
+            recolor(getContentPane(), UiTheme.LIGHT);
+        }
+        canvas.setZoomChangeListener(camera::refreshZoomLabel);
         canvas.setViewportSize(mapScrollPane.getViewport().getWidth(), mapScrollPane.getViewport().getHeight());
+        // Space belongs to play/pause: no non-input control may hold keyboard focus.
+        playbackRate.setFocusable(false);
+        showPathToggle.setFocusable(false);
+        showTrajectoryToggle.setFocusable(false);
+        coordinateToggle.setFocusable(false);
+        movementModeBox.setFocusable(false);
+        checkpointTypeBox.setFocusable(false);
+        diagonalToggle.setFocusable(false);
+        bindToggle.setFocusable(false);
+        addCheckpointButton.setFocusable(false);
+        unitList.setFocusable(false);
+        checkpointList.setFocusable(false);
         bindConfigurationControls();
         bindTimelineControls();
+        bindKeyboardShortcuts();
         addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosed(WindowEvent event) {
@@ -120,10 +199,14 @@ public final class SimulatorWorkbench extends JFrame {
                 seekExecutor.shutdownNow();
             }
         });
-        refresh(session.snapshot());
+        refresh(session.snapshotFrame());
         pack();
         setLocationByPlatform(true);
-        SwingUtilities.invokeLater(this::updateViewportCamera);
+        // Every non-input control is unfocusable, so without this no component
+        // owns the window focus and WHEN_IN_FOCUSED_WINDOW keys never fire.
+        // The slider is the safe focus owner: it only claims the arrow keys.
+        SwingUtilities.invokeLater(timelineSlider::requestFocusInWindow);
+        SwingUtilities.invokeLater(camera::update);
     }
 
     private JPanel createContent() {
@@ -148,42 +231,55 @@ public final class SimulatorWorkbench extends JFrame {
         title.setForeground(VALUE);
         toolbar.add(title);
         toolbar.addSeparator(new Dimension(16, 1));
-        JButton step = iconButton("⏭", "推进一帧");
-        step.addActionListener(event -> {
-            stopPlayback();
-            if (!session.canTick()) {
-                footerStatus.setText("模拟已到达终态");
-                return;
-            }
-            invalidateSeek();
-            refresh(session.tick());
-        });
+        JButton step = iconButton("⏭", "推进一帧（N）");
+        step.addActionListener(event -> stepOneFrame());
         toolbar.add(step);
-        playButton.setToolTipText("运行");
+        playButton.setToolTipText("运行（空格）");
         playButton.setFocusable(false);
         playButton.setPreferredSize(new Dimension(38, 29));
-        playButton.addActionListener(event -> togglePlayback());
+        playButton.addActionListener(event -> playback.toggle());
         toolbar.add(playButton);
-        JButton reset = iconButton("↺", "重置运行");
-        reset.addActionListener(event -> {
-            stopPlayback();
-            invalidateSeek();
-            refresh(session.resetSimulation());
-        });
+        JButton reset = iconButton("↺", "重置运行（R）");
+        reset.addActionListener(event -> resetRun());
         toolbar.add(reset);
+        undoButton.addActionListener(event -> undoEdit());
+        toolbar.add(undoButton);
+        redoButton.addActionListener(event -> redoEdit());
+        toolbar.add(redoButton);
         toolbar.addSeparator(new Dimension(12, 1));
-        toolbar.add(new JLabel("回放"));
+        JLabel replayLabel = new JLabel("回放");
+        replayLabel.setForeground(LABEL_TEXT);
+        toolbar.add(replayLabel);
         playbackRate.setMaximumSize(new Dimension(78, 29));
         toolbar.add(playbackRate);
         toolbar.addSeparator(new Dimension(10, 1));
         showPathToggle.setOpaque(false);
+        showPathToggle.setForeground(VALUE);
         showPathToggle.setToolTipText("显示规划路线图");
         showPathToggle.addActionListener(event -> canvas.setShowPath(showPathToggle.isSelected()));
         toolbar.add(showPathToggle);
         showTrajectoryToggle.setOpaque(false);
+        showTrajectoryToggle.setForeground(VALUE);
         showTrajectoryToggle.setToolTipText("显示已生成帧的实际敌人轨迹");
         showTrajectoryToggle.addActionListener(event -> canvas.setShowTrajectory(showTrajectoryToggle.isSelected()));
         toolbar.add(showTrajectoryToggle);
+        coordinateToggle.setOpaque(false);
+        coordinateToggle.setForeground(VALUE);
+        coordinateToggle.setToolTipText("在每个格子右下角标注格子坐标");
+        coordinateToggle.addActionListener(event -> canvas.setShowCoordinates(coordinateToggle.isSelected()));
+        toolbar.add(coordinateToggle);
+        toolbar.addSeparator(new Dimension(10, 1));
+        JButton exportScenarioButton = iconButton("导出场景", "把当前地图与路线保存为可导入的文本文件");
+        exportScenarioButton.addActionListener(event -> scenarioFiles.exportScenario());
+        toolbar.add(exportScenarioButton);
+        JButton importScenarioButton = iconButton("导入场景", "从文本文件载入地图与路线");
+        importScenarioButton.addActionListener(event -> scenarioFiles.importScenario());
+        toolbar.add(importScenarioButton);
+        JButton exportTraceButton = iconButton("导出轨迹", "把已生成帧导出为逐帧 CSV");
+        exportTraceButton.addActionListener(event -> scenarioFiles.exportTrace());
+        toolbar.add(exportTraceButton);
+        themeToggleButton.addActionListener(event -> toggleTheme());
+        toolbar.add(themeToggleButton);
         return toolbar;
     }
 
@@ -193,15 +289,15 @@ public final class SimulatorWorkbench extends JFrame {
         panel.setBorder(BorderFactory.createLineBorder(BORDER));
         JPanel zoomBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 3));
         zoomBar.setBackground(PANEL_BACKGROUND);
-        zoomBar.add(new JLabel("缩放"));
+        JLabel zoomLabel = new JLabel("缩放");
+        zoomLabel.setForeground(LABEL_TEXT);
+        zoomBar.add(zoomLabel);
         zoomValue.setHorizontalAlignment(SwingConstants.LEFT);
         zoomBar.add(zoomValue);
         panel.add(zoomBar, BorderLayout.NORTH);
         mapScrollPane.setBorder(null);
         mapScrollPane.getViewport().setBackground(canvas.getBackground());
-        mapScrollPane.getViewport().addChangeListener(event -> {
-            updateViewportCamera();
-        });
+        mapScrollPane.getViewport().addChangeListener(event -> camera.update());
         panel.add(mapScrollPane, BorderLayout.CENTER);
         return panel;
     }
@@ -213,11 +309,14 @@ public final class SimulatorWorkbench extends JFrame {
         labels.setOpaque(false);
         labels.add(sliderFrameValue);
         labels.add(sliderTimeValue);
-        labels.add(new JLabel("精确时间"));
+        JLabel exactLabel = new JLabel("精确时间");
+        exactLabel.setForeground(LABEL_TEXT);
+        labels.add(exactLabel);
         timeInput.setColumns(11);
         timeInput.setToolTipText("输入帧号、n/30 或可精确换算为帧的秒数");
         labels.add(timeInput);
         JButton seek = new JButton("定位");
+        seek.setFocusable(false);
         seek.setToolTipText("跳转到精确帧");
         seek.addActionListener(event -> seekFromInput());
         labels.add(seek);
@@ -226,6 +325,15 @@ public final class SimulatorWorkbench extends JFrame {
         timelineSlider.setFocusable(true);
         timelineSlider.setToolTipText("时间轴单位为帧");
         panel.add(timelineSlider, BorderLayout.CENTER);
+        JPanel statusRow = new JPanel(new BorderLayout(8, 0));
+        statusRow.setOpaque(false);
+        operationStatus.setForeground(VALUE);
+        operationStatus.setBorder(new EmptyBorder(2, 6, 2, 6));
+        footerStatus.setForeground(LABEL_TEXT);
+        footerStatus.setBorder(new EmptyBorder(2, 6, 2, 6));
+        statusRow.add(operationStatus, BorderLayout.CENTER);
+        statusRow.add(footerStatus, BorderLayout.EAST);
+        panel.add(statusRow, BorderLayout.SOUTH);
         return panel;
     }
 
@@ -235,21 +343,37 @@ public final class SimulatorWorkbench extends JFrame {
         content.setBackground(WINDOW_BACKGROUND);
         content.add(createMapSection());
         content.add(Box.createVerticalStrut(8));
+        content.add(createUnitSection());
+        content.add(Box.createVerticalStrut(8));
         content.add(createMovementSection());
         content.add(Box.createVerticalStrut(8));
         content.add(createToolSection());
         content.add(Box.createVerticalStrut(8));
-        content.add(createRuntimeSection());
-        content.add(Box.createVerticalStrut(8));
         content.add(createCheckpointSection());
+        content.add(Box.createVerticalStrut(8));
+        content.add(createCombatSection());
+        content.add(Box.createVerticalStrut(8));
+        content.add(createRuntimeSection());
         JScrollPane scroll = new JScrollPane(content, JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
                 JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
-        scroll.setPreferredSize(new Dimension(260, 0));
-        scroll.setMinimumSize(new Dimension(218, 0));
+        scroll.setPreferredSize(new Dimension(280, 0));
+        scroll.setMinimumSize(new Dimension(240, 0));
         scroll.setBorder(BorderFactory.createLineBorder(BORDER));
         scroll.getViewport().setBackground(WINDOW_BACKGROUND);
         scroll.getVerticalScrollBar().setUnitIncrement(16);
         return scroll;
+    }
+
+    /**
+     * Runs one scenario edit with the shared bookkeeping epilogue: playback
+     * stops, any in-flight seek is invalidated, and the UI refreshes from the
+     * session's authoritative snapshot.
+     */
+    private void runEdit(Runnable edit) {
+        edit.run();
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
     }
 
     private JPanel createMapSection() {
@@ -261,20 +385,16 @@ public final class SimulatorWorkbench extends JFrame {
         JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         actions.setOpaque(false);
         JButton fresh = new JButton("新建");
+        fresh.setFocusable(false);
         fresh.addActionListener(event -> {
-            stopPlayback();
-            invalidateSeek();
-            session.newScenario(intValue(mapWidthSpinner), intValue(mapHeightSpinner));
-            refresh(session.snapshot());
-            requestMapFit();
+            runEdit(() -> session.newScenario(intValue(mapWidthSpinner), intValue(mapHeightSpinner)));
+            camera.requestFit();
         });
         JButton demo = new JButton("示例");
+        demo.setFocusable(false);
         demo.addActionListener(event -> {
-            stopPlayback();
-            invalidateSeek();
-            session.loadDemoScenario();
-            refresh(session.snapshot());
-            requestMapFit();
+            runEdit(session::loadDemoScenario);
+            camera.requestFit();
         });
         actions.add(fresh);
         actions.add(demo);
@@ -283,6 +403,48 @@ public final class SimulatorWorkbench extends JFrame {
         c.gridwidth = 2;
         c.insets = new Insets(7, 0, 0, 0);
         section.add(actions, c);
+        return section;
+    }
+
+    private JPanel createUnitSection() {
+        JPanel section = section("单位");
+        section.setLayout(new BorderLayout(5, 5));
+        unitList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        unitList.setVisibleRowCount(2);
+        section.add(new JScrollPane(unitList), BorderLayout.CENTER);
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        actions.setOpaque(false);
+        JButton add = new JButton("添加");
+        add.setFocusable(false);
+        add.setToolTipText("复制当前路线为新单位");
+        add.addActionListener(event -> runEdit(session::addDraft));
+        actions.add(add);
+        JButton remove = new JButton("删除");
+        remove.setFocusable(false);
+        remove.setToolTipText("删除选中的单位（至少保留一个）");
+        remove.addActionListener(event -> {
+            int index = unitList.getSelectedIndex();
+            if (index < 0) {
+                return;
+            }
+            try {
+                runEdit(() -> session.removeDraft(index));
+            } catch (IllegalArgumentException error) {
+                operationStatus.setText("无法删除：" + error.getMessage());
+            }
+        });
+        actions.add(remove);
+        section.add(actions, BorderLayout.SOUTH);
+        unitList.addListSelectionListener(event -> {
+            if (refreshing || event.getValueIsAdjusting()) {
+                return;
+            }
+            int index = unitList.getSelectedIndex();
+            if (index >= 0 && index != session.selectedDraftIndex()) {
+                session.selectDraft(index);
+                refresh(session.snapshotFrame());
+            }
+        });
         return section;
     }
 
@@ -296,23 +458,97 @@ public final class SimulatorWorkbench extends JFrame {
         c.gridy = 2;
         c.gridwidth = 2;
         diagonalToggle.setOpaque(false);
+        diagonalToggle.setForeground(VALUE);
         section.add(diagonalToggle, c);
         return section;
     }
 
     private JPanel createToolSection() {
         JPanel section = section("编辑");
-        section.setLayout(new GridLayout(2, 4, 4, 4));
+        section.setLayout(new GridBagLayout());
+        section.setOpaque(false);
+        JPanel tools = new JPanel(new GridLayout(2, 4, 4, 4));
+        tools.setOpaque(false);
         ButtonGroup group = new ButtonGroup();
-        section.add(toolButton(group, EditorTool.OPEN, new SwatchIcon(SimulationCanvas.terrainColor(UiTerrain.OPEN)), "通路"));
-        section.add(toolButton(group, EditorTool.BOX, new SwatchIcon(SimulationCanvas.terrainColor(UiTerrain.BOX)), "箱子"));
-        section.add(toolButton(group, EditorTool.PIT, new SwatchIcon(SimulationCanvas.terrainColor(UiTerrain.PIT)), "坑"));
-        section.add(toolButton(group, EditorTool.WALL, new SwatchIcon(SimulationCanvas.terrainColor(UiTerrain.WALL)), "墙"));
-        section.add(toolButton(group, EditorTool.SPAWN, "S", "起点"));
-        section.add(toolButton(group, EditorTool.ENDPOINT, "E", "终点"));
-        section.add(toolButton(group, EditorTool.CHECKPOINT, "+", "添加移动检查点"));
-        section.add(toolButton(group, EditorTool.BROWSE, "浏览", "浏览地图：左键拖动平移"));
+        tools.add(toolButton(group, EditorTool.OPEN, new SwatchIcon(canvas, UiTerrain.OPEN), "通路"));
+        tools.add(toolButton(group, EditorTool.BOX, new SwatchIcon(canvas, UiTerrain.BOX), "箱子"));
+        tools.add(toolButton(group, EditorTool.PIT, new SwatchIcon(canvas, UiTerrain.PIT), "坑"));
+        tools.add(toolButton(group, EditorTool.WALL, new SwatchIcon(canvas, UiTerrain.WALL), "墙"));
+        tools.add(toolButton(group, EditorTool.SPAWN, "S", "起点"));
+        tools.add(toolButton(group, EditorTool.ENDPOINT, "E", "终点"));
+        tools.add(toolButton(group, EditorTool.CHECKPOINT, "+", "添加移动检查点"));
+        tools.add(toolButton(group, EditorTool.BROWSE, "浏览",
+                "浏览地图：左键拖动平移（任意工具下中键或空格+左键也可平移）"));
+        GridBagConstraints c = baseConstraints();
+        c.gridx = 0;
+        c.gridy = 0;
+        c.gridwidth = 2;
+        c.weightx = 1d;
+        c.fill = GridBagConstraints.HORIZONTAL;
+        section.add(tools, c);
+        // The numeric editors live in one fixed CardLayout slot: the S/E
+        // tools swap their row in, every other tool shows an empty card, so
+        // the sidebar never reshapes around them.
+        spawnEditorRow.setOpaque(false);
+        spawnEditorRow.add(spawnXSpinner);
+        JLabel spawnComma = new JLabel(",");
+        spawnComma.setForeground(LABEL_TEXT);
+        spawnEditorRow.add(spawnComma);
+        spawnEditorRow.add(spawnYSpinner);
+        endpointEditorRow.setOpaque(false);
+        endpointEditorRow.add(endpointXSpinner);
+        JLabel endpointComma = new JLabel(",");
+        endpointComma.setForeground(LABEL_TEXT);
+        endpointEditorRow.add(endpointComma);
+        endpointEditorRow.add(endpointYSpinner);
+        routePointEditorSlot.setOpaque(false);
+        JPanel emptyCard = new JPanel();
+        emptyCard.setOpaque(false);
+        routePointEditorSlot.add(emptyCard, "none");
+        routePointEditorSlot.add(spawnEditorRow, "spawn");
+        routePointEditorSlot.add(endpointEditorRow, "endpoint");
+        addFormRow(section, c, 1, "起终点", routePointEditorSlot);
+        addRoutePointCommit(spawnXSpinner, spawnYSpinner, true);
+        addRoutePointCommit(endpointXSpinner, endpointYSpinner, false);
+        updateRoutePointEditorVisibility();
         return section;
+    }
+
+    /** Shows exactly the numeric row of the active route-point tool, if any. */
+    private void updateRoutePointEditorVisibility() {
+        String card = switch (selectedTool) {
+            case SPAWN -> "spawn";
+            case ENDPOINT -> "endpoint";
+            default -> "none";
+        };
+        routePointEditorCards.show(routePointEditorSlot, card);
+    }
+
+    /** Spinners commit exact decimal coordinates; canvas clicks snap to cell centers. */
+    private void addRoutePointCommit(JSpinner xSpinner, JSpinner ySpinner, boolean spawn) {
+        String pointLabel = spawn ? "起点" : "终点";
+        xSpinner.setToolTipText(pointLabel + " X 坐标（世界坐标，可为小数）");
+        ySpinner.setToolTipText(pointLabel + " Y 坐标（世界坐标，可为小数）");
+        javax.swing.event.ChangeListener commit = event -> {
+            if (refreshing) {
+                return;
+            }
+            UiPoint point = new UiPoint(floatValue(xSpinner), floatValue(ySpinner));
+            try {
+                runEdit(() -> {
+                    if (spawn) {
+                        session.placeSpawn(point);
+                    } else {
+                        session.placeEndpoint(point);
+                    }
+                });
+            } catch (IllegalArgumentException error) {
+                operationStatus.setText("无法移动" + pointLabel + "：" + error.getMessage());
+                refresh(session.snapshotFrame());
+            }
+        };
+        xSpinner.addChangeListener(commit);
+        ySpinner.addChangeListener(commit);
     }
 
     private JPanel createRuntimeSection() {
@@ -331,60 +567,218 @@ public final class SimulatorWorkbench extends JFrame {
         return section;
     }
 
+    private JPanel createCombatSection() {
+        JPanel section = section("战斗状态");
+        section.setLayout(new GridBagLayout());
+
+        JButton stunButton = new JButton("注入");
+        stunButton.setToolTipText("下一帧起眩晕指定秒数");
+        stunButton.setFocusable(false);
+        stunButton.addActionListener(event -> {
+            try {
+                session.applyStun(floatValue(stunSecondsSpinner));
+                operationStatus.setText("已安排：下一帧起眩晕 " + floatValue(stunSecondsSpinner) + " 秒");
+                // Refresh immediately so the slider max tracks a truncated timeline.
+                refresh(session.snapshotFrame());
+            } catch (RuntimeException error) {
+                operationStatus.setText("无法眩晕：" + error.getMessage());
+            }
+        });
+        addCombatRow(section, 0, "眩晕", stunSecondsSpinner, new JLabel("秒"), stunButton);
+
+        JButton pushButton = new JButton("注入");
+        pushButton.setToolTipText("下一帧起以给定速度(格/秒)推动指定秒数");
+        pushButton.setFocusable(false);
+        pushButton.addActionListener(event -> {
+            try {
+                session.applyDisplacement(floatValue(pushXSpinner), floatValue(pushYSpinner),
+                        floatValue(pushSecondsSpinner));
+                operationStatus.setText("已安排：下一帧起击退 ("
+                        + floatValue(pushXSpinner) + ", " + floatValue(pushYSpinner) + ") 持续 "
+                        + floatValue(pushSecondsSpinner) + " 秒");
+                refresh(session.snapshotFrame());
+            } catch (RuntimeException error) {
+                operationStatus.setText("无法击退：" + error.getMessage());
+            }
+        });
+        addCombatRow(section, 1, "击退", pushXSpinner, pushYSpinner, pushSecondsSpinner,
+                new JLabel("秒"), pushButton);
+
+        bindToggle.setToolTipText("束缚期间单位不移动（下一帧起生效）");
+        bindToggle.addActionListener(event -> {
+            if (refreshing) {
+                return;
+            }
+            try {
+                session.setUnitBound(bindToggle.isSelected());
+                operationStatus.setText(bindToggle.isSelected()
+                        ? "已安排：下一帧起束缚" : "已安排：下一帧起解除束缚");
+            } catch (RuntimeException error) {
+                operationStatus.setText("无法束缚：" + error.getMessage());
+            }
+            // The toggle follows the session's display state: a scheduled intent
+            // stays pressed; a rejected injection rolls the toggle back.
+            refresh(session.snapshotFrame());
+        });
+        addCombatRow(section, 2, "束缚", bindToggle);
+        return section;
+    }
+
+    /** One labeled combat row: label at gridx 0, controls flow-left at gridx 1. */
+    private void addCombatRow(JPanel section, int row, String label, Component... fields) {
+        GridBagConstraints c = baseConstraints();
+        JLabel name = new JLabel(label);
+        name.setForeground(LABEL_TEXT);
+        c.gridx = 0;
+        c.gridy = row;
+        c.weightx = 0d;
+        section.add(name, c);
+        c.gridx = 1;
+        c.weightx = 1d;
+        JPanel rowPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 2, 0));
+        rowPanel.setOpaque(false);
+        for (Component field : fields) {
+            rowPanel.add(field);
+        }
+        section.add(rowPanel, c);
+    }
+
     private JPanel createCheckpointSection() {
         JPanel section = section("检查点");
         section.setLayout(new BorderLayout(5, 5));
+
+        JPanel editor = new JPanel(new GridBagLayout());
+        editor.setOpaque(false);
+        GridBagConstraints c = baseConstraints();
+        c.gridx = 0;
+        c.gridy = 0;
+        c.weightx = 0d;
+        editor.add(new JLabel("类型"), c);
+        c.gridx = 1;
+        c.weightx = 1d;
+        checkpointTypeBox.setRenderer(new javax.swing.DefaultListCellRenderer() {
+            @Override
+            public Component getListCellRendererComponent(JList<?> list, Object value,
+                                                          int index, boolean isSelected,
+                                                          boolean cellHasFocus) {
+                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
+                if (value instanceof UiCheckpointType type) {
+                    setText(type.label());
+                }
+                return this;
+            }
+        });
+        editor.add(checkpointTypeBox, c);
+        c.gridx = 0;
+        c.gridy = 1;
+        c.weightx = 0d;
+        editor.add(new JLabel("参数"), c);
+        c.gridx = 1;
+        c.weightx = 1d;
+        JPanel parameters = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        parameters.setOpaque(false);
+        parameters.add(checkpointSecondsSpinner);
+        parameters.add(checkpointAreaSpinner);
+        editor.add(parameters, c);
+        c.gridx = 0;
+        c.gridy = 2;
+        c.weightx = 0d;
+        checkpointCoordLabel = new JLabel("坐标");
+        editor.add(checkpointCoordLabel, c);
+        c.gridx = 1;
+        c.weightx = 1d;
+        checkpointCoordPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+        checkpointCoordPanel.setOpaque(false);
+        checkpointCoordPanel.add(checkpointXSpinner);
+        JLabel comma = new JLabel(",");
+        comma.setForeground(LABEL_TEXT);
+        checkpointCoordPanel.add(comma);
+        checkpointCoordPanel.add(checkpointYSpinner);
+        editor.add(checkpointCoordPanel, c);
+        section.add(editor, BorderLayout.NORTH);
+
         checkpointList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         checkpointList.setVisibleRowCount(5);
+        // Selecting a checkpoint echoes its type and parameters into the panel,
+        // so 更新 never overwrites with stale spinner values.
+        checkpointList.addListSelectionListener(event -> {
+            if (refreshing || event.getValueIsAdjusting()) {
+                return;
+            }
+            int index = checkpointList.getSelectedIndex();
+            if (index < 0 || index >= checkpointModel.size()) {
+                return;
+            }
+            UiCheckpoint selected = session.snapshot().checkpoints().get(index);
+            checkpointTypeBox.setSelectedItem(selected.type());
+            checkpointSecondsSpinner.setValue((double) selected.value());
+            checkpointAreaSpinner.setValue(selected.area());
+            if (selected.point() != null) {
+                checkpointXSpinner.setValue((double) selected.point().x());
+                checkpointYSpinner.setValue((double) selected.point().y());
+            }
+        });
         section.add(new JScrollPane(checkpointList), BorderLayout.CENTER);
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
+
+        JPanel actions = new JPanel(new GridLayout(2, 3, 4, 4));
         actions.setOpaque(false);
+        addCheckpointButton.setToolTipText("加入列表（选中项之前插入，未选中则加到末尾）");
+        addCheckpointButton.addActionListener(event -> addCheckpointFromPanel());
+        actions.add(addCheckpointButton);
+        JButton update = new JButton("更新");
+        update.setFocusable(false);
+        update.setToolTipText("把选中的检查点改为当前类型和参数");
+        update.addActionListener(event -> updateSelectedCheckpoint());
+        actions.add(update);
+        JButton up = iconButton("↑", "上移选中的检查点");
+        up.addActionListener(event -> moveSelectedCheckpoint(-1));
+        actions.add(up);
+        JButton down = iconButton("↓", "下移选中的检查点");
+        down.addActionListener(event -> moveSelectedCheckpoint(1));
+        actions.add(down);
         JButton remove = iconButton("−", "删除选中的检查点");
         remove.addActionListener(event -> {
             int index = checkpointList.getSelectedIndex();
-            if (index >= 0) {
-                stopPlayback();
-                invalidateSeek();
-                session.removeCheckpoint(index);
-                refresh(session.snapshot());
+            if (index < 0) {
+                return;
+            }
+            try {
+                runEdit(() -> session.removeCheckpoint(index));
+            } catch (IllegalArgumentException error) {
+                operationStatus.setText("无法删除：" + error.getMessage());
             }
         });
+        actions.add(remove);
         JButton clear = iconButton("×", "清空检查点");
         clear.addActionListener(event -> {
-            stopPlayback();
-            invalidateSeek();
-            session.clearCheckpoints();
-            refresh(session.snapshot());
+            try {
+                runEdit(session::clearCheckpoints);
+            } catch (IllegalArgumentException error) {
+                operationStatus.setText("无法清空：" + error.getMessage());
+            }
         });
-        actions.add(remove);
         actions.add(clear);
         section.add(actions, BorderLayout.SOUTH);
+
+        checkpointTypeBox.addActionListener(event -> refreshCheckpointControls());
+        refreshCheckpointControls();
         return section;
     }
 
     private void bindConfigurationControls() {
         movementModeBox.addActionListener(event -> {
             if (!refreshing) {
-                stopPlayback();
-                invalidateSeek();
-                session.setMovementMode((UiMovementMode) movementModeBox.getSelectedItem());
-                refresh(session.snapshot());
+                runEdit(() -> session.setMovementMode((UiMovementMode) movementModeBox.getSelectedItem()));
             }
         });
         speedSpinner.addChangeListener(event -> {
             if (!refreshing) {
-                stopPlayback();
-                invalidateSeek();
-                session.setAttributeSpeed(((Number) speedSpinner.getValue()).floatValue());
-                refresh(session.snapshot());
+                runEdit(() -> session.setAttributeSpeed(floatValue(speedSpinner)));
             }
         });
         diagonalToggle.addActionListener(event -> {
             if (!refreshing) {
-                stopPlayback();
-                invalidateSeek();
-                session.setAllowDiagonalMove(diagonalToggle.isSelected());
-                refresh(session.snapshot());
+                runEdit(() -> session.setAllowDiagonalMove(diagonalToggle.isSelected()));
             }
         });
     }
@@ -394,6 +788,8 @@ public final class SimulatorWorkbench extends JFrame {
             if (refreshing) {
                 return;
             }
+            // Scrubbing pauses playback, matching the typed-time seek path.
+            playback.stop();
             int target = timelineSlider.getValue();
             showTimelineSelection(target);
             if (!timelineSlider.getValueIsAdjusting()) {
@@ -403,65 +799,476 @@ public final class SimulatorWorkbench extends JFrame {
         timeInput.addActionListener(event -> seekFromInput());
     }
 
-    private void applyEditorTool(UiCell cell) {
-        stopPlayback();
-        invalidateSeek();
-        switch (selectedTool) {
-            case OPEN -> session.setTerrain(cell, UiTerrain.OPEN);
-            case BOX -> session.setTerrain(cell, UiTerrain.BOX);
-            case PIT -> session.setTerrain(cell, UiTerrain.PIT);
-            case WALL -> session.setTerrain(cell, UiTerrain.WALL);
-            case SPAWN -> session.placeSpawn(cell);
-            case ENDPOINT -> session.placeEndpoint(cell);
-            case CHECKPOINT -> session.addCheckpoint(cell);
-            case BROWSE -> {
-                return;
-            }
-        }
-        refresh(session.snapshot());
-    }
-
-    private void togglePlayback() {
-        if (!playButton.isSelected()) {
-            stopPlayback();
+    private void applyEditorTool(UiCell cell, UiPoint point) {
+        String error = switch (selectedTool) {
+            case OPEN -> terrainError(cell, UiTerrain.OPEN);
+            case BOX -> terrainError(cell, UiTerrain.BOX);
+            case PIT -> terrainError(cell, UiTerrain.PIT);
+            case WALL -> terrainError(cell, UiTerrain.WALL);
+            // Spawn/endpoint clicks snap to the clicked cell's center; exact
+            // decimals are only accepted through the numeric editors.
+            case SPAWN -> spawnError(cell.center());
+            case ENDPOINT -> endpointError(cell.center());
+            case CHECKPOINT -> checkpointError(point);
+            case BROWSE -> null;
+        };
+        if (error != null) {
+            canvas.flashRejection(cell);
+            operationStatus.setText(error);
             return;
         }
-        playButton.setText("Ⅱ");
-        playButton.setToolTipText("暂停");
-        playbackTimer.start();
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
     }
 
-    private void advancePlayback() {
-        UiSnapshot current = null;
+    /** Like terrainError/checkpointError: a refused placement reports why, never throws. */
+    private String spawnError(UiPoint point) {
         try {
-            for (int index = 0; index < framesPerTimerTick(); index++) {
-                current = session.tick();
-                if (isTerminal(current)) {
-                    break;
+            session.placeSpawn(point);
+            return null;
+        } catch (IllegalArgumentException failure) {
+            return "无法放置起点：" + failure.getMessage();
+        }
+    }
+
+    private String endpointError(UiPoint point) {
+        try {
+            session.placeEndpoint(point);
+            return null;
+        } catch (IllegalArgumentException failure) {
+            return "无法放置终点：" + failure.getMessage();
+        }
+    }
+
+    private String terrainError(UiCell cell, UiTerrain value) {        return session.setTerrain(cell, value) ? null
+                : "该格已被起点、终点或检查点占用，不能放置地形";
+    }
+
+    private String checkpointError(UiPoint point) {
+        UiCheckpointType type = selectedCheckpointType();
+        if (!type.hasPoint()) {
+            return type.label() + "没有坐标，请用检查点面板的“添加”按钮";
+        }
+        try {
+            session.addCheckpoint(newCheckpointOfType(type, point));
+        } catch (IllegalArgumentException failure) {
+            return "无法添加：" + failure.getMessage();
+        }
+        return null;
+    }
+
+    private UiCheckpointType selectedCheckpointType() {
+        UiCheckpointType type = (UiCheckpointType) checkpointTypeBox.getSelectedItem();
+        return type == null ? UiCheckpointType.MOVE : type;
+    }
+
+    private UiCheckpoint newCheckpointOfType(UiCheckpointType type, UiPoint point) {
+        return type.create(point, floatValue(checkpointSecondsSpinner), intValue(checkpointAreaSpinner));
+    }
+
+    private void addCheckpointFromPanel() {
+        UiCheckpointType type = selectedCheckpointType();
+        if (type.hasPoint()) {
+            operationStatus.setText("坐标类检查点请在地图上用 + 工具放置");
+            return;
+        }
+        int index = checkpointList.getSelectedIndex();
+        try {
+            if (index >= 0) {
+                runEdit(() -> session.insertCheckpointBefore(index, newCheckpointOfType(type, null)));
+            } else {
+                runEdit(() -> session.addCheckpoint(newCheckpointOfType(type, null)));
+            }
+        } catch (IllegalArgumentException error) {
+            operationStatus.setText("无法添加：" + error.getMessage());
+            return;
+        }
+        checkpointList.setSelectedIndex(index >= 0 ? index : checkpointModel.size() - 1);
+    }
+
+    private void updateSelectedCheckpoint() {
+        int index = checkpointList.getSelectedIndex();
+        if (index < 0) {
+            operationStatus.setText("请先在列表中选择一个检查点");
+            return;
+        }
+        try {
+            UiCheckpointType type = selectedCheckpointType();
+            UiPoint point = type.hasPoint()
+                    ? new UiPoint(floatValue(checkpointXSpinner), floatValue(checkpointYSpinner))
+                    : null;
+            runEdit(() -> session.updateCheckpoint(index, type, point,
+                    floatValue(checkpointSecondsSpinner), intValue(checkpointAreaSpinner)));
+        } catch (IllegalArgumentException error) {
+            operationStatus.setText("无法更新：" + error.getMessage());
+            return;
+        }
+        checkpointList.setSelectedIndex(index);
+    }
+
+    private void moveSelectedCheckpoint(int offset) {
+        int index = checkpointList.getSelectedIndex();
+        if (index < 0) {
+            return;
+        }
+        try {
+            runEdit(() -> session.moveCheckpoint(index, offset));
+        } catch (IllegalArgumentException error) {
+            operationStatus.setText("无法移动：" + error.getMessage());
+            return;
+        }
+        checkpointList.setSelectedIndex(Math.max(0, Math.min(checkpointModel.size() - 1, index + offset)));
+    }
+
+    private void stepOneFrame() {
+        playback.stop();
+        if (!session.canTick()) {
+            operationStatus.setText("模拟已到达终态");
+            return;
+        }
+        invalidateSeek();
+        refresh(session.tickFrame());
+    }
+
+    private void resetRun() {
+        playback.stop();
+        invalidateSeek();
+        session.resetSimulation();
+        refresh(session.snapshotFrame());
+    }
+
+    private void undoEdit() {
+        historyEdit(true);
+    }
+
+    private void redoEdit() {
+        historyEdit(false);
+    }
+
+    /** Applies one undo or redo; scenario size changes refit the map view. */
+    private void historyEdit(boolean isUndo) {
+        playback.stop();
+        invalidateSeek();
+        int widthBefore = session.mapWidth();
+        int heightBefore = session.mapHeight();
+        boolean applied = isUndo ? session.undo() : session.redo();
+        if (!applied) {
+            operationStatus.setText(isUndo ? "没有可撤销的操作" : "没有可重做的操作");
+            return;
+        }
+        refresh(session.snapshotFrame());
+        if (session.mapWidth() != widthBefore || session.mapHeight() != heightBefore) {
+            camera.requestFit();
+        }
+        operationStatus.setText(isUndo ? "已撤销" : "已重做");
+    }
+
+    private void bindKeyboardShortcuts() {
+        InputMap keys = getRootPane().getInputMap(JComponent.WHEN_IN_FOCUSED_WINDOW);
+        ActionMap actions = getRootPane().getActionMap();
+        shortcut(keys, actions, "undo-edit", KeyStroke.getKeyStroke("control Z"), this::undoEdit);
+        shortcut(keys, actions, "redo-edit", KeyStroke.getKeyStroke("control Y"), this::redoEdit);
+        shortcut(keys, actions, "redo-edit", KeyStroke.getKeyStroke("control shift Z"), this::redoEdit);
+        // Space pans the map while held; play/pause fires on release only when
+        // the hold was not used for panning. Key auto-repeat is ignored.
+        shortcut(keys, actions, "space-pressed", KeyStroke.getKeyStroke("pressed SPACE"), () -> {
+            canvas.setSpaceDown(true);
+        });
+        // The released binding clears the pan flag even when focus sits in a
+        // text field, so a space press can never get stuck on.
+        keys.put(KeyStroke.getKeyStroke("released SPACE"), "space-released");
+        actions.put("space-released", new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent event) {
+                canvas.setSpaceDown(false);
+                boolean panned = canvas.consumeSpacePanUsed();
+                if (!panned && globalShortcutAllowed(
+                        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager()
+                                .getFocusOwner())) {
+                    playButton.doClick();
                 }
             }
-        } catch (SimulationSession.TerminalStateException terminal) {
-            stopPlayback();
+        });
+        // Pressed-form strokes: the char overload would create KEY_TYPED bindings
+        // that only match the exact typed case ('N' vs the user's 'n').
+        shortcut(keys, actions, "step-frame", KeyStroke.getKeyStroke(KeyEvent.VK_N, 0), this::stepOneFrame);
+        shortcut(keys, actions, "reset-run", KeyStroke.getKeyStroke(KeyEvent.VK_R, 0), this::resetRun);
+    }
+
+    private static void shortcut(InputMap keys, ActionMap actions, String name,
+                                  KeyStroke stroke, Runnable action) {
+        keys.put(stroke, name);
+        actions.put(name, new AbstractAction() {
+            @Override
+            public void actionPerformed(ActionEvent event) {
+                // Bare keys (SPACE/N/R) must not fire while the user is typing.
+                if (stroke.getModifiers() == 0 && !globalShortcutAllowed(
+                        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager()
+                                .getFocusOwner())) {
+                    return;
+                }
+                action.run();
+            }
+        });
+    }
+
+    /** Global bare-key shortcuts yield to text entry; modified shortcuts (Ctrl+Z/Y) always fire. */
+    static boolean globalShortcutAllowed(Component focusOwner) {
+        return !(focusOwner instanceof javax.swing.text.JTextComponent);
+    }
+
+    /** Verify hook: the selection lists must never hold keyboard focus, or Space stops play/pause. */
+    boolean verifyListFocusPolicy() {
+        return !unitList.isFocusable() && !checkpointList.isFocusable();
+    }
+
+    /**
+     * Verify hook: a scenario at the format's outer limits must leave every
+     * editor spinner inside its model range, otherwise its step buttons die.
+     */
+    boolean verifyImportStaysInSpinnerRange() {
+        session.importScenario("""
+                # arknights pathfinding scenario v3
+                map 100 100
+                unit 1
+                spawn 1 1
+                endpoint 50 50
+                movement GROUND
+                speed 20
+                diagonal true
+                """);
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
+        return spinnerCanStep(speedSpinner)
+                && spinnerCanStep(mapWidthSpinner)
+                && spinnerCanStep(mapHeightSpinner);
+    }
+
+    private static boolean spinnerCanStep(JSpinner spinner) {
+        return spinner.getModel() instanceof SpinnerNumberModel model && model.getNextValue() != null;
+    }
+
+    /** Verify hook: huge spinner maxima must not widen the editors and clip the sidebar. */
+    boolean verifySidebarFits() {
+        return speedSpinner.getPreferredSize().width < 120
+                && checkpointSecondsSpinner.getPreferredSize().width < 120
+                && checkpointAreaSpinner.getPreferredSize().width < 120
+                && checkpointXSpinner.getPreferredSize().width < 120
+                && spawnXSpinner.getPreferredSize().width < 120;
+    }
+
+    /** Screenshot-driver hook: advance one frame and repaint. */
+    void sessionTickForShot() {
+        session.tick();
+        refresh(session.snapshotFrame());
+    }
+
+    /**
+     * Verify hook: playback refreshes must preserve the checkpoint list
+     * selection, otherwise 更新 is unusable while playing.
+     */
+    boolean verifyCheckpointSelectionSurvivesRefresh() {
+        session.loadDemoScenario();
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
+        checkpointList.setSelectedIndex(1);
+        session.tick();
+        refresh(session.snapshotFrame());
+        return checkpointList.getSelectedIndex() == 1;
+    }
+
+    /** Verify hook: refused spawn/endpoint placements report an error, never throw. */
+    boolean verifyRoutePointRejectionFeedback() {
+        UiPoint checkpointCell = session.snapshot().checkpoints().get(0).point();
+        String spawnMessage = spawnError(checkpointCell);
+        String endpointMessage = endpointError(session.snapshot().spawn());
+        if (spawnMessage == null || endpointMessage == null) {
+            return false;
         }
-        refresh(current == null ? session.snapshot() : current);
-        if (current != null && isTerminal(current)) {
-            stopPlayback();
+        // The demo spawn must be untouched by the refused moves above.
+        return session.snapshot().spawn().x() == 1.5f && session.snapshot().spawn().y() == 1.5f;
+    }
+
+    /** Verify hook: the decimal checkpoint flow keeps exact coordinates end to end. */
+    boolean verifyDecimalCheckpointFlow() {
+        session.newScenario(8, 3);
+        EditorTool previousTool = selectedTool;
+        selectedTool = EditorTool.CHECKPOINT;
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
+        applyEditorTool(new UiCell(6, 1), new UiPoint(6.5f, 1.1222f));
+        selectedTool = previousTool;
+        List<UiCheckpoint> checkpoints = session.snapshot().checkpoints();
+        if (checkpoints.size() != 1 || checkpoints.get(0).point() == null
+                || Math.abs(checkpoints.get(0).point().y() - 1.1222f) > 0f) {
+            return false;
+        }
+        String text = session.exportScenario();
+        session.newScenario(8, 3);
+        session.importScenario(text);
+        selectedTool = EditorTool.OPEN;
+        playback.stop();
+        invalidateSeek();
+        refresh(session.snapshotFrame());
+        return Math.abs(session.snapshot().checkpoints().get(0).point().y() - 1.1222f) <= 0f;
+    }
+
+    /** Verify hook: spawn/endpoint numeric rows only show for their own tool. */
+    boolean verifyRoutePointEditorVisibility() {
+        EditorTool previousTool = selectedTool;
+        try {
+            selectedTool = EditorTool.OPEN;
+            updateRoutePointEditorVisibility();
+            if (visibleRoutePointCard() != null) {
+                return false;
+            }
+            selectedTool = EditorTool.SPAWN;
+            updateRoutePointEditorVisibility();
+            if (visibleRoutePointCard() != spawnEditorRow) {
+                return false;
+            }
+            selectedTool = EditorTool.ENDPOINT;
+            updateRoutePointEditorVisibility();
+            return visibleRoutePointCard() == endpointEditorRow;
+        } finally {
+            selectedTool = previousTool;
+            updateRoutePointEditorVisibility();
         }
     }
 
-    private void stopPlayback() {
-        playbackTimer.stop();
-        playButton.setSelected(false);
-        playButton.setText("▶");
-        playButton.setToolTipText("运行");
+    /** The row the CardLayout currently shows, or null for the empty card. */
+    private JPanel visibleRoutePointCard() {
+        for (Component component : routePointEditorSlot.getComponents()) {
+            if (component.isVisible()) {
+                return component == spawnEditorRow || component == endpointEditorRow
+                        ? (JPanel) component : null;
+            }
+        }
+        return null;
     }
 
-    private int framesPerTimerTick() {
-        return switch (playbackRate.getSelectedIndex()) {
-            case 1 -> 3;
-            case 2 -> 10;
-            default -> 1;
-        };
+    /** Verify hook: typed 4-decimal coordinates commit exactly through the spinner editor. */
+    boolean verifyCoordinateSpinnerAcceptsDecimal() {
+        javax.swing.JSpinner.NumberEditor editor =
+                (javax.swing.JSpinner.NumberEditor) checkpointXSpinner.getEditor();
+        editor.getTextField().setValue(1.1222d);
+        try {
+            checkpointXSpinner.commitEdit();
+        } catch (java.text.ParseException failure) {
+            return false;
+        }
+        double committed = ((Number) checkpointXSpinner.getValue()).doubleValue();
+        checkpointXSpinner.setValue(0.5d);
+        return Math.abs(committed - 1.1222d) < 1e-9;
+    }
+
+    // ----- theming -----------------------------------------------------------
+
+    private static UiTheme loadTheme() {
+        return "dark".equals(Preferences.userNodeForPackage(SimulatorWorkbench.class)
+                .get("theme", "light")) ? UiTheme.DARK : UiTheme.LIGHT;
+    }
+
+    private void saveTheme() {
+        Preferences.userNodeForPackage(SimulatorWorkbench.class)
+                .put("theme", theme == UiTheme.DARK ? "dark" : "light");
+    }
+
+    private void toggleTheme() {
+        UiTheme previous = theme;
+        theme = theme == UiTheme.DARK ? UiTheme.LIGHT : UiTheme.DARK;
+        WINDOW_BACKGROUND = theme.windowBackground();
+        PANEL_BACKGROUND = theme.panelBackground();
+        BORDER = theme.border();
+        VALUE = theme.valueText();
+        LABEL_TEXT = theme.labelText();
+        canvas.setTheme(theme);
+        mapScrollPane.getViewport().setBackground(theme.canvasBackground());
+        recolor(getContentPane(), previous);
+        themeToggleButton.setText(theme == UiTheme.DARK ? "☀" : "☾");
+        saveTheme();
+    }
+
+    /** Remaps chrome and input-control colors in place, keyed by the previous theme. */
+    private void recolor(Component component, UiTheme previous) {
+        boolean toDark = theme == UiTheme.DARK;
+        if (component instanceof JComponent jc && !(component instanceof SimulationCanvas)) {
+            remapBackground(jc, previous, toDark);
+            remapForeground(jc, previous, toDark);
+            remapBorder(jc, previous);
+        }
+        if (component instanceof Container container) {
+            for (Component child : container.getComponents()) {
+                recolor(child, previous);
+            }
+        }
+    }
+
+    private void remapBackground(JComponent jc, UiTheme previous, boolean toDark) {
+        Color bg = jc.getBackground();
+        if (bg == null) {
+            return;
+        }
+        boolean input = jc instanceof JTextField || jc instanceof JList || jc instanceof JComboBox;
+        if (bg.equals(previous.windowBackground())) {
+            jc.setBackground(theme.windowBackground());
+        } else if (bg.equals(previous.panelBackground())) {
+            jc.setBackground(theme.panelBackground());
+        } else if (toDark && luminance(bg) > 150) {
+            jc.setBackground(input ? theme.canvasBackground() : theme.panelBackground());
+        } else if (!toDark && luminance(bg) < 120) {
+            jc.setBackground(input ? Color.WHITE : UiTheme.LIGHT.panelBackground());
+        }
+    }
+
+    private void remapForeground(JComponent jc, UiTheme previous, boolean toDark) {
+        Color fg = jc.getForeground();
+        if (fg == null) {
+            return;
+        }
+        if (fg.equals(previous.valueText())) {
+            jc.setForeground(theme.valueText());
+        } else if (fg.equals(previous.labelText())) {
+            jc.setForeground(theme.labelText());
+        } else if (toDark && luminance(fg) < 120) {
+            jc.setForeground(theme.valueText());
+        } else if (!toDark && luminance(fg) > 150) {
+            jc.setForeground(UiTheme.LIGHT.valueText());
+        }
+    }
+
+    private static double luminance(Color color) {
+        return 0.299 * color.getRed() + 0.587 * color.getGreen() + 0.114 * color.getBlue();
+    }
+
+    private void remapBorder(JComponent jc, UiTheme previous) {
+        Border remapped = remapBorder(jc.getBorder(), previous);
+        if (remapped != jc.getBorder()) {
+            jc.setBorder(remapped);
+        }
+    }
+
+    private Border remapBorder(Border border, UiTheme previous) {
+        if (border instanceof TitledBorder titled) {
+            TitledBorder next = new TitledBorder(remapBorder(titled.getBorder(), previous), titled.getTitle());
+            if (titled.getTitleColor() != null && titled.getTitleColor().equals(previous.valueText())) {
+                next.setTitleColor(theme.valueText());
+            }
+            return next;
+        }
+        if (border instanceof LineBorder line && previous.border().equals(line.getLineColor())) {
+            return BorderFactory.createLineBorder(theme.border());
+        }
+        if (border instanceof CompoundBorder compound) {
+            return BorderFactory.createCompoundBorder(
+                    remapBorder(compound.getOutsideBorder(), previous),
+                    remapBorder(compound.getInsideBorder(), previous));
+        }
+        return border;
     }
 
     private void seekFromInput() {
@@ -469,17 +1276,18 @@ public final class SimulatorWorkbench extends JFrame {
         try {
             frame = SimulationSession.parseTimeToFrame(timeInput.getText());
         } catch (IllegalArgumentException error) {
-            footerStatus.setText(error.getMessage());
+            operationStatus.setText(error.getMessage());
             timeInput.selectAll();
             return;
         }
-        stopPlayback();
+        playback.stop();
         requestSeek(frame);
     }
 
     private void requestSeek(long frame) {
         if (frame < 0L || frame > Integer.MAX_VALUE - 1L) {
-            footerStatus.setText("帧号超出范围");
+            operationStatus.setText("帧号超出范围");
+            refresh(session.snapshotFrame());
             return;
         }
         long request = seekRequest.incrementAndGet();
@@ -489,7 +1297,7 @@ public final class SimulatorWorkbench extends JFrame {
         long revision = session.scenarioRevision();
         pendingSeek = seekExecutor.submit(() -> {
             try {
-                UiSnapshot result = session.seekFrame(frame);
+                UiFrame result = session.seekFrame(frame);
                 SwingUtilities.invokeLater(() -> {
                     if (request != seekRequest.get() || revision != session.scenarioRevision()) {
                         return;
@@ -502,7 +1310,8 @@ public final class SimulatorWorkbench extends JFrame {
                 }
                 SwingUtilities.invokeLater(() -> {
                     if (request == seekRequest.get()) {
-                        footerStatus.setText(error.getMessage());
+                        operationStatus.setText(error.getMessage());
+                        refresh(session.snapshotFrame());
                     }
                 });
             }
@@ -519,7 +1328,7 @@ public final class SimulatorWorkbench extends JFrame {
 
     private void showTimelineSelection(int frame) {
         try {
-            UiSnapshot generated = session.generatedStateAtFrame(frame);
+            UiFrame generated = session.generatedStateAtFrame(frame);
             if (generated != null) {
                 refresh(generated);
             } else {
@@ -531,10 +1340,12 @@ public final class SimulatorWorkbench extends JFrame {
         }
     }
 
-    private void refresh(UiSnapshot snapshot) {
-        if (snapshot == null) {
+    private void refresh(UiFrame frame) {
+        if (frame == null || frame.units().isEmpty()) {
             return;
         }
+        UiSnapshot snapshot = frame.units().get(
+                Math.min(session.selectedDraftIndex(), frame.units().size() - 1));
         refreshing = true;
         try {
             mapWidthSpinner.setValue(snapshot.width());
@@ -542,131 +1353,106 @@ public final class SimulatorWorkbench extends JFrame {
             movementModeBox.setSelectedItem(snapshot.movementMode());
             speedSpinner.setValue((double) snapshot.attributeSpeed());
             diagonalToggle.setSelected(snapshot.allowDiagonalMove());
+            spawnXSpinner.setValue((double) snapshot.spawn().x());
+            spawnYSpinner.setValue((double) snapshot.spawn().y());
+            endpointXSpinner.setValue((double) snapshot.endpoint().x());
+            endpointYSpinner.setValue((double) snapshot.endpoint().y());
             canvas.setSnapshot(snapshot);
-            canvas.setTrajectory(showTrajectoryToggle.isSelected()
-                    ? trajectoryThroughFrame(snapshot.frame()) : List.of());
+            canvas.setUnits(frame.units());
+            canvas.setTrajectories(showTrajectoryToggle.isSelected()
+                    ? trajectoriesThroughFrame(frame.frame()) : List.of());
             timelineSlider.setMaximum(Math.max(0, session.generatedLastFrame()));
             timelineSlider.setValue(Math.min(snapshot.frame(), timelineSlider.getMaximum()));
+            undoButton.setEnabled(session.canUndo());
+            redoButton.setEnabled(session.canRedo());
             frameValue.setText(Integer.toString(snapshot.frame()));
             timeValue.setText(SimulationSession.formatFrameTime(snapshot.frame()));
             sliderFrameValue.setText("帧 " + snapshot.frame());
             sliderTimeValue.setText(SimulationSession.formatFrameTime(snapshot.frame()));
-            timeInput.setText(Long.toString(snapshot.frame()));
-            modeValue.setText(snapshot.unitMode());
-            checkpointValue.setText(checkpointLabel(snapshot));
-            positionValue.setText(formatPoint(snapshot.entityPosition()));
-            velocityValue.setText(formatPoint(snapshot.inertiaVelocity()));
-            avoidanceValue.setText(formatPoint(snapshot.avoidance())
+            // Keep whatever the user is typing in the seek field; a later blur
+            // or an actual seek refreshes it with the confirmed frame.
+            if (!timeInput.hasFocus()) {
+                timeInput.setText(Long.toString(snapshot.frame()));
+            }
+            modeValue.setText(snapshot.unitMode() + (snapshot.bound() ? "，束缚" : ""));
+            bindToggle.setSelected(session.bindStateForDisplay());
+            checkpointValue.setText(UiFormat.checkpointLabel(snapshot));
+            positionValue.setText(UiFormat.point(snapshot.entityPosition()));
+            velocityValue.setText(UiFormat.point(snapshot.inertiaVelocity()));
+            avoidanceValue.setText(UiFormat.point(snapshot.avoidance())
                     + (snapshot.avoidanceRecomputed() ? "  刷新" : ""));
-            targetValue.setText(formatPoint(snapshot.target()));
-            nextNodeValue.setText(formatCell(snapshot.nextNode()));
+            targetValue.setText(UiFormat.point(snapshot.target()));
+            nextNodeValue.setText(UiFormat.cell(snapshot.nextNode()));
             statusValue.setText(snapshot.transition().isBlank() ? "-" : snapshot.transition());
-            footerStatus.setText(statusLabel(snapshot));
+            // The simulation state channel: refresh() may always overwrite this.
+            footerStatus.setText(UiFormat.statusLabel(snapshot));
+            refreshUnitList();
             refreshCheckpointList(snapshot);
-            refreshZoomLabel();
+            refreshCheckpointControls();
+            camera.refreshZoomLabel();
         } finally {
             refreshing = false;
         }
     }
 
-    private void applyRequestedViewPosition() {
-        canvas.applyRequestedViewPosition();
+    private void refreshUnitList() {
+        unitModel.clear();
+        for (int index = 0; index < session.unitCount(); index++) {
+            unitModel.addElement("单位 " + (index + 1));
+        }
+        unitList.setSelectedIndex(session.selectedDraftIndex());
     }
 
-    private void updateViewportCamera() {
-        int width = mapScrollPane.getViewport().getWidth();
-        int height = mapScrollPane.getViewport().getHeight();
-        if (width <= 1 || height <= 1) {
-            return;
+    private List<List<UiSnapshot>> trajectoriesThroughFrame(int frame) {
+        List<UiFrame> frames = session.generatedStates();
+        int inclusiveCount = Math.min(frames.size(), Math.max(0, frame) + 1);
+        List<List<UiSnapshot>> perUnit = new ArrayList<>();
+        for (int unit = 0; unit < session.unitCount(); unit++) {
+            List<UiSnapshot> path = new ArrayList<>(inclusiveCount);
+            for (int index = 0; index < inclusiveCount; index++) {
+                List<UiSnapshot> units = frames.get(index).units();
+                path.add(units.get(Math.min(unit, units.size() - 1)));
+            }
+            perUnit.add(List.copyOf(path));
         }
-        if (initialMapFitPending) {
-            initialMapFitPending = false;
-            lastViewportWidth = width;
-            lastViewportHeight = height;
-            canvas.setViewportSize(width, height);
-            canvas.setZoom(canvas.fitZoom());
-            mapScrollPane.getViewport().setViewPosition(new Point(0, 0));
-            refreshZoomLabel();
-            return;
-        }
-        if (width == lastViewportWidth && height == lastViewportHeight) {
-            return;
-        }
-        Point oldView = mapScrollPane.getViewport().getViewPosition();
-        int priorWidth = lastViewportWidth;
-        int priorHeight = lastViewportHeight;
-        if (priorWidth <= 1 || priorHeight <= 1) {
-            priorWidth = width;
-            priorHeight = height;
-        }
-        double oldCenterWorldX = canvas.worldXAtCanvas(oldView.x + priorWidth / 2d);
-        double oldCenterWorldY = canvas.worldYAtCanvas(oldView.y + priorHeight / 2d);
-        lastViewportWidth = width;
-        lastViewportHeight = height;
-        canvas.setViewportSize(width, height);
-        canvas.setZoomKeepingWorld(canvas.zoom(), oldCenterWorldX, oldCenterWorldY,
-                new Point(width / 2, height / 2), oldView);
-        applyRequestedViewPosition();
-        refreshZoomLabel();
-    }
-
-    private void requestMapFit() {
-        initialMapFitPending = true;
-        lastViewportWidth = -1;
-        lastViewportHeight = -1;
-        SwingUtilities.invokeLater(this::updateViewportCamera);
-    }
-
-    private void refreshZoomLabel() {
-        zoomValue.setText(String.format(Locale.ROOT, "%.0f%%", canvas.zoomPercent()));
-    }
-
-    private List<UiSnapshot> trajectoryThroughFrame(int frame) {
-        List<UiSnapshot> states = session.generatedStates();
-        int inclusiveCount = Math.min(states.size(), Math.max(0, frame) + 1);
-        return states.subList(0, inclusiveCount);
+        return List.copyOf(perUnit);
     }
 
     private void refreshCheckpointList(UiSnapshot snapshot) {
+        // Model rebuilds clear the JList selection (a clear() is a removal).
+        // Remember and restore it so playback ticks never steal the user's
+        // selected row; the echo listener above skips while refreshing.
+        int selected = checkpointList.getSelectedIndex();
         checkpointModel.clear();
         for (int index = 0; index < snapshot.checkpoints().size(); index++) {
-            UiPoint point = snapshot.checkpoints().get(index);
-            checkpointModel.addElement(String.format(Locale.ROOT, "%02d   (%.1f, %.1f)",
-                    index + 1, point.x(), point.y()));
+            UiCheckpoint checkpoint = snapshot.checkpoints().get(index);
+            checkpointModel.addElement(UiFormat.checkpointRow(index, checkpoint,
+                    index == snapshot.activeCheckpoint()));
         }
-        if (snapshot.activeCheckpoint() >= 0 && snapshot.activeCheckpoint() < checkpointModel.size()) {
-            checkpointList.setSelectedIndex(snapshot.activeCheckpoint());
+        if (selected >= 0 && selected < checkpointModel.size()) {
+            checkpointList.setSelectedIndex(selected);
         }
     }
 
-    private static boolean isTerminal(UiSnapshot snapshot) {
-        return snapshot.completed() || "阻挡".equals(snapshot.unitMode());
-    }
-
-    private static String checkpointLabel(UiSnapshot snapshot) {
-        if (snapshot.completed()) {
-            return "已完成";
+    private void refreshCheckpointControls() {
+        UiCheckpointType type = selectedCheckpointType();
+        checkpointSecondsSpinner.setVisible(type.usesSeconds());
+        checkpointAreaSpinner.setVisible(type.usesArea());
+        if (checkpointCoordLabel != null) {
+            checkpointCoordLabel.setVisible(type.hasPoint());
         }
-        int count = snapshot.checkpoints().size();
-        return snapshot.activeCheckpoint() < count ? (snapshot.activeCheckpoint() + 1) + " / " + count : "终点";
-    }
-
-    private static String statusLabel(UiSnapshot snapshot) {
-        if (!snapshot.transition().isBlank()) {
-            return snapshot.transition();
+        if (checkpointCoordPanel != null) {
+            checkpointCoordPanel.setVisible(type.hasPoint());
         }
-        if (snapshot.completed()) {
-            return "已到达终点";
+        addCheckpointButton.setEnabled(!type.hasPoint());
+        addCheckpointButton.setToolTipText(type.hasPoint()
+                ? "坐标类检查点请在地图上用 + 工具放置，或选中后用坐标+更新移动"
+                : "加入列表（选中项之前插入，未选中则加到末尾）");
+        java.awt.Container parameters = checkpointSecondsSpinner.getParent();
+        if (parameters != null) {
+            parameters.revalidate();
+            parameters.repaint();
         }
-        return snapshot.avoidanceRecomputed() ? "避障已刷新" : "就绪";
-    }
-
-    private static String formatPoint(UiPoint point) {
-        return point == null ? "-" : String.format(Locale.ROOT, "%.4f, %.4f", point.x(), point.y());
-    }
-
-    private static String formatCell(UiCell cell) {
-        return cell == null ? "-" : cell.x() + ", " + cell.y();
     }
 
     private static JPanel verticalPanel() {
@@ -676,7 +1462,7 @@ public final class SimulatorWorkbench extends JFrame {
         return panel;
     }
 
-    private static JPanel section(String title) {
+    private JPanel section(String title) {
         JPanel panel = new JPanel();
         panel.setBackground(PANEL_BACKGROUND);
         TitledBorder border = BorderFactory.createTitledBorder(BorderFactory.createLineBorder(BORDER), title);
@@ -695,25 +1481,27 @@ public final class SimulatorWorkbench extends JFrame {
         return c;
     }
 
-    private static void addFormRow(JPanel panel, GridBagConstraints c, int row, String label, Component component) {
+    private void addFormRow(JPanel panel, GridBagConstraints c, int row, String label, Component component) {
         c.gridx = 0;
         c.gridy = row;
         c.gridwidth = 1;
         c.weightx = 0d;
-        panel.add(new JLabel(label), c);
+        JLabel name = new JLabel(label);
+        name.setForeground(LABEL_TEXT);
+        panel.add(name, c);
         c.gridx = 1;
         c.weightx = 1d;
         panel.add(component, c);
     }
 
-    private static void addStatistic(JPanel panel, int row, String label, JLabel value) {
+    private void addStatistic(JPanel panel, int row, String label, JLabel value) {
         GridBagConstraints c = baseConstraints();
         c.gridx = 0;
         c.gridy = row;
         c.weightx = 0d;
         c.insets = new Insets(2, 0, 2, 7);
         JLabel name = new JLabel(label);
-        name.setForeground(new Color(94, 111, 101));
+        name.setForeground(LABEL_TEXT);
         panel.add(name, c);
         c.gridx = 1;
         c.weightx = 1d;
@@ -721,7 +1509,7 @@ public final class SimulatorWorkbench extends JFrame {
         panel.add(value, c);
     }
 
-    private static JLabel valueLabel() {
+    private JLabel valueLabel() {
         JLabel label = new JLabel("-");
         label.setForeground(VALUE);
         label.setHorizontalAlignment(SwingConstants.RIGHT);
@@ -758,6 +1546,7 @@ public final class SimulatorWorkbench extends JFrame {
         button.addActionListener(event -> {
             selectedTool = tool;
             canvas.setBrowseMode(tool == EditorTool.BROWSE);
+            updateRoutePointEditorVisibility();
         });
         if (tool == selectedTool) {
             button.setSelected(true);
@@ -768,13 +1557,41 @@ public final class SimulatorWorkbench extends JFrame {
         return ((Number) spinner.getValue()).intValue();
     }
 
+    private static float floatValue(JSpinner spinner) {
+        return ((Number) spinner.getValue()).floatValue();
+    }
+
+    /** Keeps combat-row spinners narrow enough that the sidebar never clips horizontally. */
+    private static JSpinner narrowSpinner(JSpinner spinner) {
+        return cappedEditor(spinner, 2);
+    }
+
+    /** Coordinate editors: 4-decimal display, typed values within range commit as-is. */
+    private static JSpinner coordinateSpinner() {
+        JSpinner spinner = new JSpinner(new SpinnerNumberModel(0.5d, 0.0d,
+                (double) ScenarioCodec.MAXIMUM_DIMENSION, 0.1d));
+        spinner.setEditor(new JSpinner.NumberEditor(spinner, "0.0###"));
+        // Six columns: "1.2222" must stay fully visible while editing.
+        return cappedEditor(spinner, 6);
+    }
+
+    /** Caps the editor's column width so a huge model maximum never widens the sidebar. */
+    private static JSpinner cappedEditor(JSpinner spinner, int columns) {
+        if (spinner.getEditor() instanceof JSpinner.DefaultEditor editor) {
+            editor.getTextField().setColumns(columns);
+        }
+        return spinner;
+    }
+
     private enum EditorTool { OPEN, BOX, PIT, WALL, SPAWN, ENDPOINT, CHECKPOINT, BROWSE }
 
     private static final class SwatchIcon implements Icon {
-        private final Color color;
+        private final SimulationCanvas canvas;
+        private final UiTerrain terrain;
 
-        private SwatchIcon(Color color) {
-            this.color = color;
+        private SwatchIcon(SimulationCanvas canvas, UiTerrain terrain) {
+            this.canvas = canvas;
+            this.terrain = terrain;
         }
 
         @Override
@@ -787,9 +1604,9 @@ public final class SimulatorWorkbench extends JFrame {
         public void paintIcon(Component component, Graphics graphics, int x, int y) {
             Graphics2D canvas = (Graphics2D) graphics.create();
             try {
-                canvas.setColor(color);
+                canvas.setColor(this.canvas.terrainColor(terrain));
                 canvas.fillRect(x, y, getIconWidth(), getIconHeight());
-                canvas.setColor(new Color(54, 65, 60));
+                canvas.setColor(new Color(128, 138, 132));
                 canvas.drawRect(x, y, getIconWidth() - 1, getIconHeight() - 1);
             } finally {
                 canvas.dispose();

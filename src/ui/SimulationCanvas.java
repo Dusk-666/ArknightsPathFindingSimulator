@@ -17,45 +17,80 @@ import java.awt.event.MouseEvent;
 import java.awt.geom.Path2D;
 import java.util.List;
 import java.util.Locale;
-import java.util.function.Consumer;
 
 /** World-coordinate map renderer. Every drawing and hit test uses this camera. */
 public final class SimulationCanvas extends JComponent {
     private static final int PADDING = 24;
     private static final double MIN_ZOOM = 0.1d;
     private static final double MAX_ZOOM_MULTIPLIER = 300d;
-    private static final Color BACKGROUND = new Color(234, 240, 235);
-    private static final Color GRID_LINE = new Color(191, 204, 196);
-    private static final Color PATH = new Color(68, 135, 116);
-    private static final Color TRAJECTORY = new Color(198, 57, 46);
-    private static final float TRAJECTORY_OPACITY = 1.00f;
+    private UiTheme theme = UiTheme.LIGHT;
+    private Color BACKGROUND = theme.canvasBackground();
+    private Color GRID_LINE = theme.gridLine();
+    private Color PATH = theme.path();
+    private Color TRAJECTORY = theme.trajectory();
+    private Color[] UNIT_TRAJECTORY_COLORS = theme.unitTrajectoryColors();
+    private Color[] UNIT_COLORS = theme.unitColors();
     private static final double TRAJECTORY_HIT_RADIUS = 30d;
     private static final int HOVER_INVALIDATION_WIDTH = 520;
     private static final int HOVER_INVALIDATION_HEIGHT = 140;
-    private static final Color ENTITY = new Color(222, 89, 64);
-    private static final Color CURSOR = new Color(38, 50, 45);
-    private static final Color SPAWN = new Color(43, 137, 91);
-    private static final Color ENDPOINT = new Color(184, 61, 67);
-    private static final Color CHECKPOINT = new Color(45, 122, 171);
+    private static final long REJECTION_FLASH_MILLIS = 400L;
+    /** Cell coordinate labels need room; below this pixel size they are hidden. */
+    private static final int COORDINATE_LABEL_MIN_PIXELS = 20;
+    private Color REJECTION = theme.rejection();
+    private Color ENTITY = theme.entity();
+    private Color CURSOR = theme.cursor();
+    private Color SPAWN = theme.spawn();
+    private Color ENDPOINT = theme.endpoint();
+    private Color CHECKPOINT = theme.checkpoint();
 
-    private final Consumer<UiCell> cellHandler;
+    /** Switches the palette and repaints; the simulation data is untouched. */
+    public void setTheme(UiTheme newTheme) {
+        this.theme = newTheme;
+        BACKGROUND = newTheme.canvasBackground();
+        GRID_LINE = newTheme.gridLine();
+        PATH = newTheme.path();
+        TRAJECTORY = newTheme.trajectory();
+        UNIT_TRAJECTORY_COLORS = newTheme.unitTrajectoryColors();
+        UNIT_COLORS = newTheme.unitColors();
+        REJECTION = newTheme.rejection();
+        ENTITY = newTheme.entity();
+        CURSOR = newTheme.cursor();
+        SPAWN = newTheme.spawn();
+        ENDPOINT = newTheme.endpoint();
+        CHECKPOINT = newTheme.checkpoint();
+        setBackground(BACKGROUND);
+        repaint();
+    }
+
+    Color terrainColor(UiTerrain terrain) {
+        return theme.terrain(terrain);
+    }
+
+    private final java.util.function.BiConsumer<UiCell, UiPoint> cellHandler;
     private UiSnapshot snapshot;
-    private List<UiSnapshot> trajectoryStates = List.of();
+    private List<UiSnapshot> units = List.of();
+    private List<List<UiSnapshot>> trajectories = List.of();
     private boolean showPath;
     private boolean showTrajectory = true;
+    private boolean showCoordinates;
     private boolean browseMode;
+    private boolean spaceDown;
+    private boolean spaceUsedForPan;
     private UiCell lastDraggedCell;
     private Point mapPanStart;
     private Point mapPanViewStart;
     private Point hoverPosition;
     private UiSnapshot hoverSample;
+    private int hoverUnit;
+    private UiCell rejectionCell;
+    private long rejectionDeadline;
     private double zoom = 1d;
     private int viewportWidth = 1;
     private int viewportHeight = 1;
     private Point requestedViewPosition;
     private Runnable zoomChangeListener = () -> { };
 
-    public SimulationCanvas(Consumer<UiCell> cellHandler) {
+    public SimulationCanvas(java.util.function.BiConsumer<UiCell, UiPoint> cellHandler) {
         this.cellHandler = cellHandler;
         setOpaque(true);
         setBackground(BACKGROUND);
@@ -64,9 +99,17 @@ public final class SimulationCanvas extends JComponent {
         MouseAdapter pointerHandler = new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent event) {
-                if (browseMode && javax.swing.SwingUtilities.isLeftMouseButton(event)) {
+                if (javax.swing.SwingUtilities.isMiddleMouseButton(event)
+                        || (javax.swing.SwingUtilities.isLeftMouseButton(event)
+                                && (browseMode || spaceDown))) {
+                    if (spaceDown && javax.swing.SwingUtilities.isLeftMouseButton(event)) {
+                        spaceUsedForPan = true;
+                    }
                     beginMapPan(event);
                     updateHover(event);
+                    return;
+                }
+                if (!javax.swing.SwingUtilities.isLeftMouseButton(event)) {
                     return;
                 }
                 lastDraggedCell = null;
@@ -75,9 +118,12 @@ public final class SimulationCanvas extends JComponent {
 
             @Override
             public void mouseDragged(MouseEvent event) {
-                if (browseMode && mapPanStart != null) {
+                if (mapPanStart != null) {
                     panMap(event);
                     updateHover(event);
+                    return;
+                }
+                if (!javax.swing.SwingUtilities.isLeftMouseButton(event)) {
                     return;
                 }
                 sendCell(event);
@@ -137,10 +183,27 @@ public final class SimulationCanvas extends JComponent {
         repaint();
     }
 
-    public void setTrajectory(List<UiSnapshot> states) {
-        trajectoryStates = states == null ? List.of() : List.copyOf(states);
+    /** Sets every unit's current state; the snapshot still owns terrain and markers. */
+    public void setUnits(List<UiSnapshot> value) {
+        units = value == null ? List.of() : value;
         refreshHoverSample();
         repaint();
+    }
+
+    /**
+     * Sets one trajectory per unit. Callers must pass lists they never mutate
+     * afterwards; the canvas keeps the references so a playback frame does not
+     * copy an ever-growing timeline.
+     */
+    public void setTrajectories(List<List<UiSnapshot>> value) {
+        trajectories = value == null ? List.of() : value;
+        refreshHoverSample();
+        repaint();
+    }
+
+    /** Single-unit trajectory convenience kept for callers without a stage. */
+    public void setTrajectory(List<UiSnapshot> states) {
+        setTrajectories(states == null ? List.of() : List.of(states));
     }
 
     public void setShowPath(boolean value) {
@@ -154,12 +217,43 @@ public final class SimulationCanvas extends JComponent {
         repaint();
     }
 
+    /** Toggles the per-cell "x,y" coordinate labels in each cell's bottom-right corner. */
+    public void setShowCoordinates(boolean value) {
+        showCoordinates = value;
+        repaint();
+    }
+
     /** Enables pixel-for-pixel viewport panning with the primary mouse button. */
     public void setBrowseMode(boolean value) {
         browseMode = value;
         mapPanStart = null;
         mapPanViewStart = null;
         setCursor(Cursor.getPredefinedCursor(value ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+    }
+
+    /** Space held: left-drag pans instead of editing, under any tool. */
+    public void setSpaceDown(boolean value) {
+        spaceDown = value;
+    }
+
+    /** Whether the current space hold already panned the map; consumed on space release. */
+    public boolean consumeSpacePanUsed() {
+        boolean used = spaceUsedForPan;
+        spaceUsedForPan = false;
+        return used;
+    }
+
+    /** Flashes a refused edit target so a rejected placement is visible, not silent. */
+    public void flashRejection(UiCell cell) {
+        rejectionCell = cell;
+        rejectionDeadline = System.currentTimeMillis() + REJECTION_FLASH_MILLIS;
+        repaint();
+        javax.swing.Timer timer = new javax.swing.Timer((int) REJECTION_FLASH_MILLIS, event -> {
+            rejectionCell = null;
+            repaint();
+        });
+        timer.setRepeats(false);
+        timer.start();
     }
 
     /** Called on the EDT after this canvas accepts a new camera zoom. */
@@ -266,6 +360,8 @@ public final class SimulationCanvas extends JComponent {
         double worldX = canvasToWorldX(x);
         double worldY = canvasToWorldY(y);
         int cellX = (int) Math.floor(worldX);
+        // Display y grows upward, so the floor of the world y maps to the tile
+        // directly - no extra flip needed here, the inverse mapping handled it.
         int cellY = (int) Math.floor(worldY);
         if (cellX < 0 || cellX >= snapshot.width() || cellY < 0 || cellY >= snapshot.height()) {
             return null;
@@ -294,7 +390,8 @@ public final class SimulationCanvas extends JComponent {
     @Override
     public String getToolTipText(MouseEvent event) {
         UiSnapshot sample = nearestTrajectorySampleAt(event.getX(), event.getY());
-        return sample == null ? null : formatHoverPosition(sample);
+        return sample == null ? null
+                : formatHoverPosition(sample, trajectories.size() > 1 ? hoverUnit : -1);
     }
 
     @Override
@@ -319,6 +416,7 @@ public final class SimulationCanvas extends JComponent {
             }
             drawMarkers(canvas);
             drawUnit(canvas);
+            drawRejectionFlash(canvas);
             drawHoverSampleMarker(canvas);
             drawHoverPosition(canvas);
         } finally {
@@ -330,16 +428,38 @@ public final class SimulationCanvas extends JComponent {
         for (int y = 0; y < snapshot.height(); y++) {
             for (int x = 0; x < snapshot.width(); x++) {
                 int left = worldToCanvasX(x);
-                int top = worldToCanvasY(y);
+                // With the y-up display the cell's screen top edge is the world
+                // line y+1; worldToCanvasY(y) is its bottom edge.
+                int top = worldToCanvasY(y + 1d);
                 int size = worldLengthToPixels(1d);
                 UiTerrain terrain = snapshot.terrainAt(new UiCell(x, y));
                 canvas.setColor(terrainColor(terrain));
                 canvas.fillRect(left, top, size, size);
                 drawTerrainDetail(canvas, terrain, left, top, size);
+                if (showCoordinates) {
+                    drawCellCoordinate(canvas, x, y, left, top, size);
+                }
+                // Grid lines last: labels and terrain details must never
+                // cover the cell outlines.
                 canvas.setColor(GRID_LINE);
                 canvas.drawRect(left, top, size, size);
             }
         }
+    }
+
+    /** The "x,y" label sits in the cell's bottom-right corner, like map.ark-nights.com. */
+    private void drawCellCoordinate(Graphics2D canvas, int cellX, int cellY,
+                                    int left, int top, int size) {
+        if (size < COORDINATE_LABEL_MIN_PIXELS) {
+            return;
+        }
+        String text = cellX + "," + cellY;
+        canvas.setFont(new Font(Font.SANS_SERIF, Font.PLAIN,
+                Math.max(9, Math.min(14, size / 4))));
+        int inset = Math.max(2, size / 10);
+        canvas.setColor(theme.labelText());
+        int width = canvas.getFontMetrics().stringWidth(text);
+        canvas.drawString(text, left + size - inset - width, top + size - inset);
     }
 
     private void drawTerrainDetail(Graphics2D canvas, UiTerrain terrain, int left, int top, int size) {
@@ -373,13 +493,12 @@ public final class SimulationCanvas extends JComponent {
     }
 
     private void drawTrajectory(Graphics2D canvas) {
-        if (trajectoryStates.size() < 2) {
-            return;
-        }
-        Composite original = canvas.getComposite();
-        canvas.setComposite(AlphaComposite.SrcOver.derive(TRAJECTORY_OPACITY));
-        try {
-            canvas.setColor(TRAJECTORY);
+        for (int unit = 0; unit < trajectories.size(); unit++) {
+            List<UiSnapshot> trajectoryStates = trajectories.get(unit);
+            if (trajectoryStates.size() < 2) {
+                continue;
+            }
+            canvas.setColor(UNIT_TRAJECTORY_COLORS[unit % UNIT_TRAJECTORY_COLORS.length]);
             canvas.setStroke(new BasicStroke(trajectoryStrokeWidth(),
                     BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER));
             for (int index = 1; index < trajectoryStates.size(); index++) {
@@ -395,33 +514,42 @@ public final class SimulationCanvas extends JComponent {
                         worldToCanvasYFloat(current.entityPosition().y()));
                 canvas.draw(segment);
             }
-        } finally {
-            canvas.setComposite(original);
         }
     }
 
     private UiSnapshot nearestTrajectorySampleAt(int canvasX, int canvasY) {
-        if (!showTrajectory || trajectoryStates.isEmpty()) {
+        if (!showTrajectory || trajectories.isEmpty()) {
             return null;
         }
         double bestDistanceSquared = TRAJECTORY_HIT_RADIUS * TRAJECTORY_HIT_RADIUS;
         UiSnapshot result = null;
-        for (UiSnapshot sample : trajectoryStates) {
-            double sampleX = worldToCanvasXFloat(sample.entityPosition().x());
-            double sampleY = worldToCanvasYFloat(sample.entityPosition().y());
-            double distanceSquared = distanceSquared(canvasX, canvasY, sampleX, sampleY);
-            if (distanceSquared > bestDistanceSquared) {
-                continue;
+        int resultUnit = 0;
+        for (int unit = 0; unit < trajectories.size(); unit++) {
+            for (UiSnapshot sample : trajectories.get(unit)) {
+                double sampleX = worldToCanvasXFloat(sample.entityPosition().x());
+                double sampleY = worldToCanvasYFloat(sample.entityPosition().y());
+                double distanceSquared = distanceSquared(canvasX, canvasY, sampleX, sampleY);
+                if (distanceSquared > bestDistanceSquared) {
+                    continue;
+                }
+                bestDistanceSquared = distanceSquared;
+                result = sample;
+                resultUnit = unit;
             }
-            bestDistanceSquared = distanceSquared;
-            result = sample;
         }
+        hoverUnit = resultUnit;
         return result;
     }
 
     private void updateHover(MouseEvent event) {
         Rectangle dirty = hoverInvalidationBounds();
-        hoverPosition = event.getPoint();
+        Point position = event.getPoint();
+        // A full repaint here would revalidate the scroll pane while it
+        // pans; moving within one hover box keeps the previous sample.
+        if (hoverPosition != null && dirty != null && dirty.contains(position)) {
+            return;
+        }
+        hoverPosition = position;
         refreshHoverSample();
         repaintHover(dirty);
     }
@@ -466,7 +594,8 @@ public final class SimulationCanvas extends JComponent {
         if (hoverPosition == null || hoverSample == null) {
             return;
         }
-        String text = formatHoverPosition(hoverSample);
+        String text = formatHoverPosition(hoverSample,
+                trajectories.size() > 1 ? hoverUnit : -1);
         canvas.setFont(new Font(Font.SANS_SERIF, Font.PLAIN, 12));
         java.awt.FontMetrics metrics = canvas.getFontMetrics();
         int padding = 6;
@@ -495,12 +624,13 @@ public final class SimulationCanvas extends JComponent {
         }
         int x = worldToCanvasX(hoverSample.entityPosition().x());
         int y = worldToCanvasY(hoverSample.entityPosition().y());
-        canvas.setColor(TRAJECTORY);
+        canvas.setColor(UNIT_TRAJECTORY_COLORS[hoverUnit % UNIT_TRAJECTORY_COLORS.length]);
         canvas.fillOval(x - 1, y - 1, 3, 3);
     }
 
-    private static String formatHoverPosition(UiSnapshot sample) {
-        return String.format(Locale.ROOT, "\u7b2c %d \u5e27\uff1a\u4f4d\u7f6e (%.4f, %.4f)", sample.frame(),
+    private static String formatHoverPosition(UiSnapshot sample, int unitIndex) {
+        String prefix = unitIndex >= 0 ? "单位 " + (unitIndex + 1) + "，" : "";
+        return String.format(Locale.ROOT, "%s第 %d 帧：位置 (%.4f, %.4f)", prefix, sample.frame(),
                 sample.entityPosition().x(), sample.entityPosition().y());
     }
 
@@ -570,7 +700,7 @@ public final class SimulationCanvas extends JComponent {
         }
         UiCell nextNode = snapshot.nextNode();
         int left = worldToCanvasX(nextNode.x());
-        int top = worldToCanvasY(nextNode.y());
+        int top = worldToCanvasY(nextNode.y() + 1d);
         int size = worldLengthToPixels(1d);
         canvas.setColor(new Color(35, 93, 85));
         canvas.setStroke(new BasicStroke(Math.max(2f, (float) (zoom * 0.075d))));
@@ -585,17 +715,25 @@ public final class SimulationCanvas extends JComponent {
         if (snapshot.frame() == 0) {
             drawMarker(canvas, snapshot.spawn(), SPAWN, "S", false);
             for (int index = 0; index < snapshot.checkpoints().size(); index++) {
-                drawMarker(canvas, snapshot.checkpoints().get(index), CHECKPOINT,
+                UiCheckpoint checkpoint = snapshot.checkpoints().get(index);
+                if (checkpoint.point() == null) {
+                    continue;
+                }
+                drawMarker(canvas, checkpoint.point(), CHECKPOINT,
                         Integer.toString(index + 1), true);
             }
         }
         drawMarker(canvas, snapshot.endpoint(), ENDPOINT, "E", false);
         if (snapshot.target() != null) {
+            // Waypoint ring: dashed, hollow, and sized to stay inside one
+            // cell, so it reads as a hint rather than a route marker.
             int x = worldToCanvasX(snapshot.target().x());
             int y = worldToCanvasY(snapshot.target().y());
-            int radius = Math.max(6, worldLengthToPixels(0.14d));
+            int radius = Math.max(4, Math.min(worldLengthToPixels(0.12d),
+                    worldLengthToPixels(0.5d) / 2 - 2));
             canvas.setColor(new Color(32, 104, 95));
-            canvas.setStroke(new BasicStroke(Math.max(1.5f, (float) (zoom * 0.045d))));
+            canvas.setStroke(new BasicStroke(Math.max(1.2f, (float) (zoom * 0.03d)),
+                    BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 10f, new float[]{4f, 3f}, 0f));
             canvas.drawOval(x - radius, y - radius, radius * 2, radius * 2);
         }
     }
@@ -624,20 +762,49 @@ public final class SimulationCanvas extends JComponent {
         }
     }
 
+    /** Outlines the cell whose edit was just refused until the flash deadline passes. */
+    private void drawRejectionFlash(Graphics2D canvas) {
+        if (rejectionCell == null) {
+            return;
+        }
+        if (System.currentTimeMillis() > rejectionDeadline) {
+            rejectionCell = null;
+            return;
+        }
+        int left = worldToCanvasX(rejectionCell.x());
+        int top = worldToCanvasY(rejectionCell.y() + 1d);
+        int size = worldLengthToPixels(1d);
+        canvas.setColor(REJECTION);
+        canvas.setStroke(new BasicStroke(Math.max(2f, (float) (zoom * 0.06d))));
+        canvas.drawRoundRect(left + 1, top + 1, size - 2, size - 2, 6, 6);
+    }
+
     private void drawUnit(Graphics2D canvas) {
-        UiPoint entityPosition = snapshot.entityPosition();
+        if (units.isEmpty()) {
+            if (snapshot != null) {
+                drawUnitAt(canvas, snapshot, UNIT_COLORS[0]);
+            }
+            return;
+        }
+        for (int index = 0; index < units.size(); index++) {
+            drawUnitAt(canvas, units.get(index), UNIT_COLORS[index % UNIT_COLORS.length]);
+        }
+    }
+
+    private void drawUnitAt(Graphics2D canvas, UiSnapshot unitSnapshot, Color color) {
+        UiPoint entityPosition = unitSnapshot.entityPosition();
         int x = worldToCanvasX(entityPosition.x());
         int y = worldToCanvasY(entityPosition.y());
-        drawVector(canvas, entityPosition, snapshot.inertiaVelocity(), new Color(196, 69, 51), 2.2f);
-        drawVector(canvas, entityPosition, snapshot.givenDirection(), new Color(28, 118, 108), 0.72f);
+        drawVector(canvas, entityPosition, unitSnapshot.inertiaVelocity(), new Color(196, 69, 51), 2.2f);
+        drawVector(canvas, entityPosition, unitSnapshot.givenDirection(), new Color(28, 118, 108), 0.72f);
         int radius = Math.max(8, worldLengthToPixels(0.2d));
-        canvas.setColor(ENTITY);
+        canvas.setColor(color);
         canvas.fillOval(x - radius, y - radius, radius * 2, radius * 2);
         canvas.setColor(Color.WHITE);
         canvas.setStroke(new BasicStroke(Math.max(1.5f, (float) (zoom * 0.045d))));
         canvas.drawOval(x - radius, y - radius, radius * 2, radius * 2);
 
-        UiPoint cursorPosition = snapshot.cursorPosition();
+        UiPoint cursorPosition = unitSnapshot.cursorPosition();
         int cursorX = worldToCanvasX(cursorPosition.x());
         int cursorY = worldToCanvasY(cursorPosition.y());
         int cross = Math.max(5, worldLengthToPixels(0.125d));
@@ -654,7 +821,9 @@ public final class SimulationCanvas extends JComponent {
         int fromX = worldToCanvasX(origin.x());
         int fromY = worldToCanvasY(origin.y());
         int toX = Math.round(fromX + vector.x() * (float) zoom * scale);
-        int toY = Math.round(fromY + vector.y() * (float) zoom * scale);
+        // The display y grows upward, so a positive world-y component points
+        // toward smaller canvas y.
+        int toY = Math.round(fromY - vector.y() * (float) zoom * scale);
         canvas.setColor(color);
         canvas.setStroke(new BasicStroke(Math.max(1.5f, (float) (zoom * 0.045d)),
                 BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
@@ -689,7 +858,11 @@ public final class SimulationCanvas extends JComponent {
             return;
         }
         lastDraggedCell = cell;
-        cellHandler.accept(cell);
+        // Route-point tools want the exact world coordinate under the pointer;
+        // cell tools ignore the second argument.
+        UiPoint point = new UiPoint((float) canvasToWorldX(event.getX()),
+                (float) canvasToWorldY(event.getY()));
+        cellHandler.accept(cell, point);
     }
 
     private int worldToCanvasX(double worldX) {
@@ -697,7 +870,8 @@ public final class SimulationCanvas extends JComponent {
     }
 
     private int worldToCanvasY(double worldY) {
-        return Math.round((float) (PADDING + worldY * zoom));
+        // The display origin is the bottom-left: world y grows upward on screen.
+        return Math.round((float) (PADDING + (snapshot.height() - worldY) * zoom));
     }
 
     private float worldToCanvasXFloat(float worldX) {
@@ -705,7 +879,7 @@ public final class SimulationCanvas extends JComponent {
     }
 
     private float worldToCanvasYFloat(float worldY) {
-        return (float) (PADDING + worldY * zoom);
+        return (float) (PADDING + (snapshot.height() - worldY) * zoom);
     }
 
     private double canvasToWorldX(int canvasX) {
@@ -721,7 +895,7 @@ public final class SimulationCanvas extends JComponent {
     }
 
     double worldYAtCanvas(double canvasY) {
-        return (canvasY - PADDING) / zoom;
+        return snapshot.height() - (canvasY - PADDING) / zoom;
     }
 
     private int worldLengthToPixels(double worldLength) {
@@ -768,15 +942,6 @@ public final class SimulationCanvas extends JComponent {
         int width = canvas.getFontMetrics().stringWidth(text);
         int baseline = y + (canvas.getFontMetrics().getAscent() - canvas.getFontMetrics().getDescent()) / 2;
         canvas.drawString(text, x - width / 2, baseline);
-    }
-
-    static Color terrainColor(UiTerrain terrain) {
-        return switch (terrain) {
-            case OPEN -> new Color(249, 252, 249);
-            case BOX -> new Color(194, 107, 84);
-            case PIT -> new Color(223, 177, 62);
-            case WALL -> new Color(81, 97, 91);
-        };
     }
 
     protected class AccessibleSimulationCanvas extends AccessibleJComponent {

@@ -53,6 +53,9 @@ public final class StageClock {
     }
 
     private static float elapsedSeconds(long frames) {
-        return frames * F32.DT;
+        // float32 clock contract: the long frame count narrows to float at the
+        // multiply, so counts past 2^24 quantize to the float grid. That is the
+        // accepted float32 behavior and stays bit-identical with upstream.
+        return (float) frames * F32.DT;
     }
 }

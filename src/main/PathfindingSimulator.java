@@ -12,6 +12,8 @@ import java.util.function.Consumer;
 public final class PathfindingSimulator {
     public static final int DEFAULT_TRACE_CAPACITY = 10_000;
     public static final float ENDPOINT_RADIUS = Checkpoint.DEFAULT_MOVE_RADIUS;
+    /** Arrival radius used by the visitEveryNodeStably policy. */
+    private static final float STABLE_NODE_RADIUS = 0.25f;
 
     private final GridMap map;
     private final Route route;
@@ -122,8 +124,80 @@ public final class PathfindingSimulator {
         return tick(lastGlobalFrame == Long.MIN_VALUE ? 0L : lastGlobalFrame + 1L);
     }
 
+    /**
+     * Holds the unit motionless (keeping inertia) starting at the supplied
+     * frame for the given seconds, rounded to whole frames.
+     */
+    public void stun(long globalFrame, float seconds) {
+        requireInjectionFrame(globalFrame);
+        requireDuration(seconds);
+        requireInjectionEligible();
+        unit.setMode(UnitMode.STUNNED);
+        unit.setTimedModeUntilGlobalFrame(globalFrame + durationFrames(seconds));
+    }
+
+    /**
+     * Pushes the unit at a constant velocity for the given seconds starting at
+     * the supplied frame. Terrain collision still applies; after the duration
+     * the unit returns to steering-driven movement.
+     */
+    public void displace(long globalFrame, Vec2f velocity, float seconds) {
+        requireInjectionFrame(globalFrame);
+        requireDuration(seconds);
+        if (velocity == null || !Float.isFinite(velocity.x()) || !Float.isFinite(velocity.y())) {
+            throw new IllegalArgumentException("Displacement velocity must be finite");
+        }
+        requireInjectionEligible();
+        unit.setMode(UnitMode.DISPLACED);
+        unit.setDisplacementVelocity(velocity);
+        unit.setTimedModeUntilGlobalFrame(globalFrame + durationFrames(seconds));
+    }
+
+    /** Binds or releases the unit; a bound unit skips integration in every moving mode. */
+    public void setBound(boolean bound) {
+        unit.setBound(bound);
+    }
+
+    private void requireInjectionFrame(long globalFrame) {
+        if (globalFrame < 0L || (lastGlobalFrame != Long.MIN_VALUE && globalFrame != lastGlobalFrame + 1L)) {
+            throw new IllegalArgumentException(
+                    "Injection frame must be the next frame after " + lastGlobalFrame);
+        }
+    }
+
+    private static void requireDuration(float seconds) {
+        if (!Float.isFinite(seconds) || seconds < 0f) {
+            throw new IllegalArgumentException("Duration must be finite and non-negative");
+        }
+    }
+
+    private void requireInjectionEligible() {
+        if (unit.mode() == UnitMode.BLOCKED || unit.mode() == UnitMode.COMPLETED
+                || unit.mode() == UnitMode.VANISHED) {
+            throw new IllegalStateException("Cannot inject into a unit in " + unit.mode());
+        }
+    }
+
+    private void expireTimedMode(long globalFrame) {
+        if ((unit.mode() == UnitMode.STUNNED || unit.mode() == UnitMode.DISPLACED)
+                && globalFrame >= unit.timedModeUntilGlobalFrame()) {
+            unit.setDisplacementVelocity(Vec2f.ZERO);
+            unit.setTimedModeUntilGlobalFrame(Long.MIN_VALUE);
+            unit.setMode(UnitMode.MOVE);
+        }
+    }
+
+    private long durationFrames(float seconds) {
+        // The rounded frame count is capped at the remaining local counter
+        // range: validateGlobalFrame rejects frame == Integer.MAX_VALUE, so the
+        // expiry frame must stay below it or the timed mode could never expire.
+        return Math.min(Math.max(1L, Math.round(seconds / F32.DT)),
+                (long) Integer.MAX_VALUE - 1L - frame);
+    }
+
     public FrameTrace tick(long globalFrame) {
         validateGlobalFrame(globalFrame);
+        expireTimedMode(globalFrame);
 
         Vec2f entityBefore = unit.entityPosition();
         Vec2f cursorBefore = unit.cursorPosition();
@@ -152,6 +226,14 @@ public final class PathfindingSimulator {
                 unit.setInertiaVelocity(collision.inertiaVelocity());
                 unit.translate(appliedDisplacement);
             }
+        } else if (unit.mode() == UnitMode.DISPLACED && !unit.bound()) {
+            Vec2f velocity = unit.displacementVelocity();
+            requestedDisplacement = velocity.multiply(F32.DT);
+            CollisionResult collision = collisionResolver.resolve(
+                    map, route.movementMode(), unit, requestedDisplacement, velocity, !outsideMap);
+            appliedDisplacement = collision.appliedDisplacement();
+            unit.setInertiaVelocity(collision.inertiaVelocity());
+            unit.translate(appliedDisplacement);
         }
 
         String transition = updateCheckpointAndEndpoint();
@@ -188,13 +270,7 @@ public final class PathfindingSimulator {
     }
 
     private void validateGlobalFrame(long globalFrame) {
-        if (globalFrame < 0L) {
-            throw new IllegalArgumentException("Global frame must be non-negative");
-        }
-        if (lastGlobalFrame != Long.MIN_VALUE && globalFrame != lastGlobalFrame + 1L) {
-            throw new IllegalArgumentException("Global frames must be consecutive: expected "
-                    + (lastGlobalFrame + 1L) + ", got " + globalFrame);
-        }
+        GlobalFrameSequencer.requireNext(lastGlobalFrame, globalFrame);
         if (frame == Integer.MAX_VALUE) {
             throw new IllegalStateException("Local audit frame counter would overflow");
         }
@@ -289,9 +365,9 @@ public final class PathfindingSimulator {
             return defaultTarget;
         }
 
-        float radius = stableNode ? 0.25f : Checkpoint.DEFAULT_MOVE_RADIUS;
+        float radius = stableNode ? STABLE_NODE_RADIUS : ENDPOINT_RADIUS;
         if (unit.cursorPosition().distanceTo(currentTile.center()) <= radius) {
-            unit.passedTileCenters().add(currentTile);
+            unit.markVisitedTileCenter(currentTile);
         }
 
         if (tileCenter && !unit.passedTileCenters().contains(currentTile)) {
@@ -361,13 +437,8 @@ public final class PathfindingSimulator {
 
     private boolean movementCheckpointComplete(Checkpoint checkpoint) {
         TileCoord cursorTile = TileCoord.fromPosition(unit.cursorPosition());
-        if (!map.contains(cursorTile)) {
-            return false;
-        }
-        if (unit.cursorPosition().distanceTo(checkpoint.point()) <= checkpoint.radius()) {
-            return true;
-        }
-        return false;
+        return map.contains(cursorTile)
+                && unit.cursorPosition().distanceTo(checkpoint.point()) <= checkpoint.radius();
     }
 
     private boolean includedWhenIgnoring(Checkpoint checkpoint) {

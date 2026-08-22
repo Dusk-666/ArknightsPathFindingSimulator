@@ -2,3 +2,6 @@ out/
 out-ui/
 .idea/
 *.iml
+smoke-shots/
+smoke/*.class
+upstream-checkout/

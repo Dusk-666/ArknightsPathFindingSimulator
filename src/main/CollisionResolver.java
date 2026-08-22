@@ -25,7 +25,7 @@ public final class CollisionResolver {
         requireFinite(requestedDisplacement, "Requested displacement");
         requireFinite(nextVelocity, "Next velocity");
         requireFinite(unit.entityPosition(), "Entity position");
-        Vec2f correctedDisplacement = requestedDisplacement;
+        Vec2f correctedDisplacement = silenceFloatNoise(requestedDisplacement);
         Vec2f correctedVelocity = nextVelocity;
         boolean collided = false;
 
@@ -127,9 +127,25 @@ public final class CollisionResolver {
         return step != 0 && current != destination;
     }
 
+    /**
+     * Zeroes displacement components at or below float noise. A sub-EPSILON
+     * component cannot meaningfully move the unit, and leaving it in would
+     * either clip through a boundary it sits next to or demand a sweep whose
+     * crossing time overflows. Silencing it keeps the unit exactly stationary.
+     */
+    private static Vec2f silenceFloatNoise(Vec2f displacement) {
+        float x = F32.abs(displacement.x()) <= F32.EPSILON ? 0f : displacement.x();
+        float y = F32.abs(displacement.y()) <= F32.EPSILON ? 0f : displacement.y();
+        if (x == displacement.x() && y == displacement.y()) {
+            return displacement;
+        }
+        return new Vec2f(x, y);
+    }
+
     private int direction(float value) {
         // Treat both signed zeroes as stationary. Float.compare avoids narrowing
-        // the float to an integer before choosing the DDA direction.
+        // the float to an integer before choosing the DDA direction. Sub-EPSILON
+        // noise is already silenced in resolve(), so only true zero stops a sweep.
         if (value == 0f) {
             return 0;
         }

@@ -45,6 +45,13 @@ public final class SimulatorTests {
         run("confirmed patrol loop rule and loop distance", SimulatorTests::patrolLoopRule);
         run("patrol loop stops checkpoint scanning for the current frame", SimulatorTests::patrolLoopStopsCheckpointScan);
         run("wait checkpoints hold inertia while still refreshing avoidance", SimulatorTests::waitAndAlertBehavior);
+        run("stun holds position for its rounded duration and expires", SimulatorTests::stunHoldsThenExpires);
+        run("displacement pushes against steering and respects collision", SimulatorTests::displacementPushesAndCollides);
+        run("bound units hold position until released", SimulatorTests::boundHoldsPosition);
+        run("combat injections reject invalid input and terminal modes", SimulatorTests::combatInjectionValidation);
+        run("stage shares path maps and the global avoidance phase", SimulatorTests::stageSharesCacheAndPhase);
+        run("stage units are independent of their companions", SimulatorTests::stageUnitsAreIndependent);
+        run("stage validates input and frame sequence", SimulatorTests::stageValidation);
         run("all stage-clock wait checkpoint kinds advance", SimulatorTests::stageClockWaitCheckpointKinds);
         run("stage clock derives time from an integer frame counter", SimulatorTests::stageClockDerivesTimeFromFrames);
         run("ignored checkpoints skip side effects and preserve portals", SimulatorTests::ignoredCheckpoints);
@@ -54,6 +61,16 @@ public final class SimulatorTests {
         run("endpoint and checkpoint radii share one constant", SimulatorTests::sharedCompletionRadius);
         run("identical scenarios produce bit-identical trajectories", SimulatorTests::deterministicBaseline);
         run("parameter validation rejects invalid input", SimulatorTests::parameterValidation);
+        run("avoidance pushes away from blocked neighbors within the margin", SimulatorTests::avoidanceNeighborInfluence);
+        run("tile-center visit policy detours through every entered tile center", SimulatorTests::visitEveryTileCenterSteering);
+        run("route distances continue from the last portal and past a terminal portal", SimulatorTests::portalRouteDistances);
+        run("a move checkpoint after a portal completes from the relocated position", SimulatorTests::postPortalCompletionUsesRelocatedPosition);
+        run("vanished and completed units reject combat injections", SimulatorTests::injectionRejectsVanishedAndCompleted);
+        run("setPlayTime rebases the clock at any frame without a jump", SimulatorTests::setPlayTimeAtNonzeroFrame);
+        run("a capacity-one trace ring still delivers every frame to the listener", SimulatorTests::traceCapacityOne);
+        run("a huge stun duration clamps instead of overflowing the expiry frame", SimulatorTests::hugeStunDurationClamps);
+        run("a sub-epsilon displacement is stationary instead of clipping walls", SimulatorTests::subEpsilonDisplacementIsStationary);
+        run("map dimensions stay within the allocation bound", SimulatorTests::mapDimensionBounds);
         System.out.println("Passed " + passed + " simulator tests.");
     }
 
@@ -840,8 +857,384 @@ public final class SimulatorTests {
         }
     }
 
-    private static Route route(Vec2f spawn, Vec2f endpoint, List<Checkpoint> checkpoints) {
-        return new Route(spawn, endpoint, checkpoints, MovementMode.GROUND, true, true, false);
+    private static void stunHoldsThenExpires() {
+        GridMap map = new GridMap(8, 1);
+        Route route = route(new Vec2f(0.5f, 0.5f), new Vec2f(7.5f, 0.5f), List.of());
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        simulator.tick(0L);
+        Vec2f moving = simulator.unit().entityPosition();
+        truth(moving.x() > 0.5f, "setup frame moves the unit");
+
+        simulator.stun(1L, 0.1f);
+        for (long frame = 1L; frame <= 3L; frame++) {
+            FrameTrace trace = simulator.tick(frame);
+            equal(UnitMode.STUNNED, trace.modeAfter(), "stun holds the mode for its duration");
+            equal(moving, simulator.unit().entityPosition(), "stunned unit holds its position exactly");
+        }
+        FrameTrace resumed = simulator.tick(4L);
+        equal(UnitMode.MOVE, resumed.modeAfter(), "stun expires into MOVE");
+        truth(simulator.unit().entityPosition().x() > moving.x(), "unit resumes movement after expiry");
+    }
+
+    private static void displacementPushesAndCollides() {
+        GridMap map = new GridMap(8, 3);
+        Route route = route(new Vec2f(0.5f, 1.5f), new Vec2f(7.5f, 1.5f), List.of());
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        simulator.tick(0L);
+        Vec2f before = simulator.unit().entityPosition();
+
+        simulator.displace(1L, new Vec2f(0f, -3f), 0.15f);
+        for (long frame = 1L; frame <= 5L; frame++) {
+            FrameTrace trace = simulator.tick(frame);
+            equal(UnitMode.DISPLACED, trace.modeAfter(), "displacement holds the mode for its duration");
+        }
+        Vec2f displaced = simulator.unit().entityPosition();
+        equal(5f * -3f * F32.DT, displaced.y() - before.y(), 0.000001f,
+                "constant velocity moves the unit each displaced frame");
+        FrameTrace resumed = simulator.tick(6L);
+        equal(UnitMode.MOVE, resumed.modeAfter(), "displacement expires into MOVE");
+
+        GridMap walledMap = new GridMap(3, 3);
+        walledMap.setRule(new TileCoord(1, 0), TileRule.impassable());
+        PathfindingSimulator walled = new PathfindingSimulator(walledMap,
+                route(new Vec2f(0.5f, 0.5f), new Vec2f(2.5f, 0.5f), List.of()), UnitConfig.normalGround(1f));
+        walled.displace(0L, new Vec2f(1f, 0f), 0.1f);
+        walled.tick(0L);
+        truth(walled.unit().entityPosition().x() <= 1f, "displacement collision stops the unit at the wall");
+    }
+
+    private static void boundHoldsPosition() {
+        GridMap map = new GridMap(8, 1);
+        PathfindingSimulator simulator = new PathfindingSimulator(map,
+                route(new Vec2f(0.5f, 0.5f), new Vec2f(7.5f, 0.5f), List.of()), UnitConfig.normalGround(1f));
+        simulator.tick(0L);
+        Vec2f moving = simulator.unit().entityPosition();
+        truth(moving.x() > 0.5f, "unbound unit moves");
+
+        simulator.setBound(true);
+        for (long frame = 1L; frame <= 3L; frame++) {
+            simulator.tick(frame);
+            equal(moving, simulator.unit().entityPosition(), "bound unit holds position");
+        }
+        simulator.setBound(false);
+        simulator.tick(4L);
+        truth(simulator.unit().entityPosition().x() > moving.x(), "released unit resumes movement");
+    }
+
+    private static void combatInjectionValidation() {
+        GridMap map = new GridMap(4, 1);
+        PathfindingSimulator simulator = new PathfindingSimulator(map,
+                route(new Vec2f(0.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of()), UnitConfig.normalGround(1f));
+        expectIllegalArgument(() -> simulator.stun(0L, -0.1f), "non-negative");
+        expectIllegalArgument(() -> simulator.displace(0L, new Vec2f(Float.NaN, 0f), 0.1f), "finite");
+        simulator.tick(0L);
+        expectIllegalArgument(() -> simulator.stun(2L, 0.1f), "next frame");
+
+        GridMap blockedMap = new GridMap(3, 1);
+        blockedMap.setRule(new TileCoord(1, 0), TileRule.impassable());
+        PathfindingSimulator blocked = new PathfindingSimulator(blockedMap,
+                route(new Vec2f(0.5f, 0.5f), new Vec2f(2.5f, 0.5f), List.of()), UnitConfig.normalGround(1f));
+        blocked.tick(0L);
+        try {
+            blocked.stun(1L, 0.1f);
+            throw new AssertionError("Stun into a blocked unit was accepted");
+        } catch (IllegalStateException expected) {
+            truth(expected.getMessage() != null && expected.getMessage().contains("BLOCKED"),
+                    "blocked injection error is explicit");
+        }
+    }
+
+    private static void stageSharesCacheAndPhase() {
+        GridMap map = new GridMap(8, 1);
+        Route sharedRoute = route(new Vec2f(0.5f, 0.5f), new Vec2f(7.5f, 0.5f), List.of());
+        PathMapCache cache = new PathMapCache();
+        Stage stage = new Stage(map, List.of(
+                new Stage.StageUnit(sharedRoute, UnitConfig.normalGround(1f)),
+                new Stage.StageUnit(sharedRoute, UnitConfig.normalGround(1f))), cache, 100);
+        List<FrameTrace> traces = stage.tick(6L);
+        equal(1, cache.entryCount(), "identical targets share one cached path map");
+        truth(traces.get(0).avoidanceRecomputed(), "first unit refreshes on the shared phase frame");
+        equal(traces.get(0).avoidanceRecomputed(), traces.get(1).avoidanceRecomputed(),
+                "all stage units share the caller's global phase");
+        equal(1, stage.simulator(1).frame(), "each unit keeps its own audit frame counter");
+
+        PathMapCache separate = new PathMapCache();
+        Stage mixed = new Stage(map, List.of(
+                new Stage.StageUnit(sharedRoute, UnitConfig.normalGround(1f)),
+                new Stage.StageUnit(route(new Vec2f(0.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of()),
+                        UnitConfig.normalGround(1f))), separate, 100);
+        mixed.tick(6L);
+        equal(2, separate.entryCount(), "different targets cache one path map each");
+    }
+
+    private static void stageUnitsAreIndependent() {
+        GridMap map = new GridMap(8, 1);
+        Route solo = route(new Vec2f(0.5f, 0.5f), new Vec2f(7.5f, 0.5f), List.of());
+        Route other = route(new Vec2f(1.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of(
+                Checkpoint.move(new Vec2f(2.5f, 0.5f))));
+        Stage alone = new Stage(map, List.of(new Stage.StageUnit(solo, UnitConfig.normalGround(1f))));
+        Stage crowded = new Stage(map, List.of(
+                new Stage.StageUnit(solo, UnitConfig.normalGround(1f)),
+                new Stage.StageUnit(other, UnitConfig.normalGround(1f))));
+        for (long frame = 0L; frame < 90L; frame++) {
+            Vec2f soloPosition = alone.tick(frame).get(0).entityAfter();
+            Vec2f crowdedPosition = crowded.tick(frame).get(0).entityAfter();
+            truth(Float.floatToIntBits(soloPosition.x()) == Float.floatToIntBits(crowdedPosition.x())
+                            && Float.floatToIntBits(soloPosition.y()) == Float.floatToIntBits(crowdedPosition.y()),
+                    "unit trajectory is bit-identical with companions at frame " + frame);
+        }
+    }
+
+    private static void stageValidation() {
+        GridMap map = new GridMap(4, 1);
+        Route route = route(new Vec2f(0.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of());
+        expectIllegalArgument(() -> new Stage(map, List.of()), "at least one");
+        expectNullPointer(() -> new Stage.StageUnit(null, UnitConfig.normalGround(1f)), "Route is required");
+        Stage stage = new Stage(map, List.of(new Stage.StageUnit(route, UnitConfig.normalGround(1f))));
+        expectIllegalArgument(() -> stage.tick(-1L), "non-negative");
+        stage.tick(0L);
+        expectIllegalArgument(() -> stage.tick(2L), "consecutive");
+    }
+
+    private static void avoidanceNeighborInfluence() {
+        AvoidanceCalculator calculator = new AvoidanceCalculator();
+        UnitConfig config = UnitConfig.normalGround(1f);
+
+        // UP wall at (1, 0), cursor at (1.2, 1.2): the foot's Y is exactly 1.0,
+        // so the up face sits 0.8 away, inside the 0.25 + 0.2 influence band.
+        GridMap upWall = new GridMap(4, 4);
+        upWall.setRule(new TileCoord(1, 0), TileRule.impassable());
+        Vec2f up = avoidanceAt(calculator, config, upWall, 1.2f, 1.2f, Vec2f.ZERO);
+        equal(new Vec2f(0f, 1f), up, "up wall inside the margin pushes straight down");
+
+        // Both the UP and LEFT neighbors blocked: each diagonal neighbor inside
+        // the band contributes its averaged push, and the sum is normalized.
+        GridMap corner = new GridMap(4, 4);
+        corner.setRule(new TileCoord(1, 0), TileRule.impassable());
+        corner.setRule(new TileCoord(0, 1), TileRule.impassable());
+        Vec2f both = avoidanceAt(calculator, config, corner, 1.2f, 1.2f, Vec2f.ZERO);
+        float diagonal = F32.sqrt(0.5f);
+        equal(diagonal, both.x(), 0.000001f, "corner walls average into a diagonal push");
+        equal(diagonal, both.y(), 0.000001f, "corner push is symmetric");
+        equal(1f, both.length(), 0.000001f, "the 8-neighbor sum is normalized");
+        Vec2f projected = avoidanceAt(calculator, config, corner, 1.2f, 1.2f, new Vec2f(1f, 0f));
+        equal(0f, projected.x(), 0.000001f, "projection strips the given-direction component");
+        equal(diagonal, projected.y(), 0.000001f, "the perpendicular avoidance component survives");
+
+        // Diagonal neighbor alone: the averaged branch fires without any cardinal help.
+        GridMap diagonalOnly = new GridMap(4, 4);
+        diagonalOnly.setRule(new TileCoord(0, 0), TileRule.impassable());
+        Vec2f diag = avoidanceAt(calculator, config, diagonalOnly, 1.2f, 1.2f, Vec2f.ZERO);
+        equal(diagonal, diag.x(), 0.000001f, "a lone diagonal wall still pushes diagonally");
+        equal(diagonal, diag.y(), 0.000001f, "lone diagonal push is symmetric");
+
+        // Below the margin: from tile (0, 0) the wall's nearest face sits 1.25
+        // from the foot, beyond 0.25 + 0.2, so it contributes nothing.
+        Vec2f none = avoidanceAt(calculator, config, upWall, 0.5f, 0.5f, Vec2f.ZERO);
+        equal(Vec2f.ZERO, none, "obstacle below the influence margin contributes nothing");
+    }
+
+    private static Vec2f avoidanceAt(AvoidanceCalculator calculator, UnitConfig config,
+                                     GridMap map, float cursorX, float cursorY, Vec2f given) {
+        Route spawn = route(new Vec2f(cursorX, cursorY), new Vec2f(3.5f, 3.5f), List.of());
+        return calculator.calculate(map, MovementMode.GROUND, config, new UnitState(spawn, config), given);
+    }
+
+    private static void visitEveryTileCenterSteering() {
+        GridMap map = new GridMap(5, 5);
+        Route route = route(new Vec2f(0.5f, 0.5f), new Vec2f(4.5f, 4.5f), List.of());
+        UnitConfig visiting = new UnitConfig(1f, 0.5f, 8f, 10f, Vec2f.ZERO, new Vec2f(0f, -0.2f), 0.2f,
+                true, false, false);
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, visiting);
+        TileCoord previousTile = TileCoord.fromPosition(simulator.unit().cursorPosition());
+        int centerDetours = 0;
+        for (long globalFrame = 0L; globalFrame < 400L && simulator.unit().mode() == UnitMode.MOVE;
+             globalFrame++) {
+            FrameTrace trace = simulator.tick(globalFrame);
+            if (trace.cursorTile().equals(previousTile)) {
+                continue;
+            }
+            previousTile = trace.cursorTile();
+            if (trace.target() == null || !trace.target().equals(previousTile.center())) {
+                continue;
+            }
+            centerDetours++;
+        }
+        truth(centerDetours >= 3, "every newly entered tile detours to its center, saw " + centerDetours);
+        equal(UnitMode.COMPLETED, simulator.unit().mode(), "the detouring unit still completes the route");
+
+        UnitConfig nodeCenter = new UnitConfig(1f, 0.5f, 8f, 10f, Vec2f.ZERO, new Vec2f(0f, -0.2f), 0.2f,
+                false, true, false);
+        PathfindingSimulator control = new PathfindingSimulator(map, route, nodeCenter);
+        TileCoord controlTile = TileCoord.fromPosition(control.unit().cursorPosition());
+        for (long globalFrame = 0L; globalFrame < 400L && control.unit().mode() == UnitMode.MOVE;
+             globalFrame++) {
+            FrameTrace trace = control.tick(globalFrame);
+            if (!trace.cursorTile().equals(controlTile)) {
+                controlTile = trace.cursorTile();
+                equal(route.endpoint(), trace.target(),
+                        "node-center policy skips already-visited next nodes and keeps the endpoint");
+            }
+        }
+    }
+
+    private static void portalRouteDistances() {
+        GridMap map = new GridMap(7, 1);
+        TileCoord start = new TileCoord(0, 0);
+
+        Route twoPortals = route(new Vec2f(0.5f, 0.5f), new Vec2f(0.5f, 0.5f), List.of(
+                Checkpoint.move(new Vec2f(2.5f, 0.5f)),
+                Checkpoint.disappear(), Checkpoint.appearAt(new Vec2f(4.5f, 0.5f)),
+                Checkpoint.disappear(), Checkpoint.appearAt(new Vec2f(6.5f, 0.5f))));
+        PathfindingSimulator chained = new PathfindingSimulator(map, twoPortals, UnitConfig.normalGround(1f));
+        equal(8f, chained.remainingRouteDistanceForCheckpoint(0, start), 0.000001f,
+                "goal zero continues from the last portal between it and the endpoint");
+
+        Route terminalPortal = route(new Vec2f(0.5f, 0.5f), new Vec2f(0.5f, 0.5f), List.of(
+                Checkpoint.move(new Vec2f(2.5f, 0.5f)),
+                Checkpoint.disappear(), Checkpoint.appearAt(new Vec2f(4.5f, 0.5f))));
+        PathfindingSimulator terminal = new PathfindingSimulator(map, terminalPortal, UnitConfig.normalGround(1f));
+        equal(6f, terminal.remainingRouteDistanceForCheckpoint(0, start), 0.000001f,
+                "a portal as the final checkpoint still originates the endpoint continuation");
+    }
+
+    private static void postPortalCompletionUsesRelocatedPosition() {
+        GridMap map = new GridMap(8, 1);
+        Route route = route(new Vec2f(0.5f, 0.5f), new Vec2f(6.5f, 0.5f), List.of(
+                Checkpoint.move(new Vec2f(1.5f, 0.5f)),
+                Checkpoint.disappear(),
+                Checkpoint.appearAt(new Vec2f(4.5f, 0.5f)),
+                Checkpoint.move(new Vec2f(5.5f, 0.5f))));
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        for (long globalFrame = 0L; globalFrame < 500L; globalFrame++) {
+            FrameTrace trace = simulator.tick(globalFrame);
+            if (trace.transition().contains("complete APPEAR_AT_POS")) {
+                break;
+            }
+        }
+        equal(new Vec2f(4.5f, 0.5f), simulator.unit().cursorPosition(), "portal relocated the cursor");
+        FrameTrace completion = null;
+        for (long globalFrame = simulator.lastGlobalFrame() + 1L; globalFrame < 600L; globalFrame++) {
+            FrameTrace trace = simulator.tick(globalFrame);
+            if (trace.transition().contains("complete MOVE")) {
+                completion = trace;
+                break;
+            }
+        }
+        truth(completion != null, "the post-portal MOVE checkpoint completes");
+        truth(completion.cursorAfter().x() > 4f,
+                "completion is measured from the relocated position, not the pre-portal one");
+    }
+
+    private static void injectionRejectsVanishedAndCompleted() {
+        PathfindingSimulator vanished = new PathfindingSimulator(new GridMap(4, 1),
+                route(new Vec2f(0.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of(
+                        Checkpoint.disappear(), Checkpoint.waitForSeconds(100f),
+                        Checkpoint.appearAt(new Vec2f(2.5f, 0.5f)))),
+                UnitConfig.normalGround(1f));
+        vanished.tick(0L);
+        equal(UnitMode.VANISHED, vanished.unit().mode(), "unit vanished on frame zero");
+        expectIllegalState(() -> vanished.stun(1L, 1f), "Cannot inject");
+        expectIllegalState(() -> vanished.displace(1L, new Vec2f(1f, 0f), 1f), "Cannot inject");
+
+        PathfindingSimulator completed = new PathfindingSimulator(new GridMap(4, 1),
+                route(new Vec2f(0.5f, 0.5f), new Vec2f(0.5f, 0.5f), List.of()), UnitConfig.normalGround(1f));
+        completed.tick(0L);
+        equal(UnitMode.COMPLETED, completed.unit().mode(), "unit spawned on its endpoint completes immediately");
+        expectIllegalState(() -> completed.stun(1L, 1f), "Cannot inject");
+        expectIllegalState(() -> completed.displace(1L, new Vec2f(1f, 0f), 1f), "Cannot inject");
+    }
+
+    private static void setPlayTimeAtNonzeroFrame() {
+        StageClock clock = new StageClock();
+        for (int index = 0; index < 100; index++) {
+            clock.tick();
+        }
+        clock.setPlayTime(10f);
+        equal(10f, clock.playTime(), 0.000001f, "rebased clock reads exactly the assigned time");
+        clock.tick();
+        equal(10f + F32.DT, clock.playTime(), 0.000001f, "the next tick continues from the new bias");
+    }
+
+    private static void traceCapacityOne() {
+        GridMap map = new GridMap(4, 1);
+        Route route = route(new Vec2f(0.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of());
+        List<FrameTrace> heard = new ArrayList<>();
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f), 1, heard::add);
+        for (long globalFrame = 0L; globalFrame < 5L; globalFrame++) {
+            simulator.tick(globalFrame);
+        }
+        equal(5, heard.size(), "the listener receives every frame even at capacity one");
+        equal(1, simulator.trace().size(), "the ring retains only the newest frame");
+        equal(4, simulator.trace().getFirst().frame(), "the retained frame is the newest one");
+        equal(4L, simulator.droppedTraceFrames(), "every older frame was evicted");
+    }
+
+    private static void hugeStunDurationClamps() {
+        GridMap map = new GridMap(4, 1);
+        Route route = route(new Vec2f(0.5f, 0.5f), new Vec2f(3.5f, 0.5f), List.of());
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        simulator.tick(0L);
+        simulator.stun(1L, 65_000f);
+        truth(simulator.unit().timedModeUntilGlobalFrame() > 0L,
+                "the clamped expiry frame stays positive instead of wrapping negative");
+        truth(simulator.unit().timedModeUntilGlobalFrame() <= (long) Integer.MAX_VALUE - 1L,
+                "the expiry frame is tickable: the audit counter rejects frame == Integer.MAX_VALUE");
+
+        // A saturating duration must land exactly on the last tickable frame...
+        PathfindingSimulator saturated = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        saturated.tick(0L);
+        saturated.stun(1L, Float.MAX_VALUE);
+        equal((long) Integer.MAX_VALUE - 1L, saturated.unit().timedModeUntilGlobalFrame(),
+                "a saturating duration clamps to the last tickable frame, not the rejected one");
+
+        // ...even when the stage starts far beyond Integer.MAX_VALUE: the cap
+        // follows the local counter, not the absolute global frame.
+        PathfindingSimulator offset = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        offset.tick(5_000_000_000L);
+        offset.stun(5_000_000_001L, Float.MAX_VALUE);
+        equal(5_000_000_001L + (long) Integer.MAX_VALUE - 2L, offset.unit().timedModeUntilGlobalFrame(),
+                "the clamp keys off the remaining local counter range");
+    }
+
+    private static void subEpsilonDisplacementIsStationary() {
+        GridMap map = new GridMap(4, 1);
+        map.setRule(new TileCoord(3, 0), TileRule.impassable());
+        Route route = route(new Vec2f(2.9999995f, 0.5f), new Vec2f(2.5f, 0.5f), List.of());
+        PathfindingSimulator simulator = new PathfindingSimulator(map, route, UnitConfig.normalGround(1f));
+        // 2e-5 tiles/s * DT = 6.7e-7 per frame, below the float-noise threshold:
+        // it must be treated as stationary instead of drifting through the wall.
+        simulator.displace(0L, new Vec2f(2e-5f, 0f), 5f);
+        for (long frame = 0L; frame <= 30L; frame++) {
+            simulator.tick(frame);
+        }
+        equal(UnitMode.DISPLACED, simulator.unit().mode(),
+                "a sub-epsilon push never latches the unit into the wall");
+        equal(2.9999995f, simulator.unit().entityPosition().x(), 0f,
+                "a sub-epsilon displacement stays put instead of clipping toward the wall");
+        equal(new TileCoord(2, 0), TileCoord.fromPosition(simulator.unit().entityPosition()),
+                "the unit never enters the wall tile");
+    }
+
+    private static void mapDimensionBounds() {
+        expectIllegalArgument(() -> new GridMap(0, 4), "positive");
+        expectIllegalArgument(() -> new GridMap(GridMap.MAXIMUM_DIMENSION + 1, 4), "at most");
+        GridMap largest = new GridMap(GridMap.MAXIMUM_DIMENSION, 2);
+        equal(GridMap.MAXIMUM_DIMENSION, largest.width(), "the bound itself is accepted");
+    }
+
+    private static void expectIllegalState(Runnable action, String messagePart) {
+        try {
+            action.run();
+        } catch (IllegalStateException error) {
+            truth(error.getMessage() != null && error.getMessage().contains(messagePart),
+                    "exception message should contain '" + messagePart + "': " + error.getMessage());
+            return;
+        }
+        throw new AssertionError("Expected IllegalStateException containing '" + messagePart + "'");
+    }
+
+    private static Route route(Vec2f spawn, Vec2f endpoint, List<Checkpoint> checkpoints) {        return new Route(spawn, endpoint, checkpoints, MovementMode.GROUND, true, true, false);
     }
 
     private static void run(String name, Runnable test) {
