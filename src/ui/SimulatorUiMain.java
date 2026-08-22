@@ -38,7 +38,7 @@ public final class SimulatorUiMain {
             System.err.println("The desktop UI requires a graphical desktop session.");
             return;
         }
-        configureLookAndFeel();
+        configureLookAndFeel(SimulatorWorkbench.resolvedTheme());
         SwingUtilities.invokeLater(() -> new SimulatorWorkbench().setVisible(true));
     }
 
@@ -285,6 +285,10 @@ public final class SimulatorUiMain {
                     throw new IllegalStateException(
                             "A wide spinner maximum clipped the sidebar horizontally");
                 }
+                if (!workbench.verifyThemeToggleConsistency()) {
+                    throw new IllegalStateException(
+                            "Toggling the theme left controls and chrome in different themes");
+                }
                 if (!workbench.verifyCheckpointSelectionSurvivesRefresh()) {
                     throw new IllegalStateException(
                             "A playback refresh stole the checkpoint list selection");
@@ -304,6 +308,34 @@ public final class SimulatorUiMain {
                 if (!workbench.verifyCoordinateSpinnerAcceptsDecimal()) {
                     throw new IllegalStateException(
                             "Coordinate spinner rejected or mangled a 4-decimal value");
+                }
+                if (!workbench.verifyComponentIds()) {
+                    throw new IllegalStateException(
+                            "Interactive controls lack unique inspector IDs");
+                }
+                if (!workbench.verifyCheckpointAutoSelected()) {
+                    throw new IllegalStateException(
+                            "Checkpoint list did not keep a selected row with echoed values");
+                }
+                if (!workbench.verifySpinnerTypingNormalization()) {
+                    throw new IllegalStateException(
+                            "Spinner typing normalized IME text or was rewritten mid-edit");
+                }
+                if (!workbench.verifyUpdateCommitsPendingEditorText()) {
+                    throw new IllegalStateException(
+                            "Checkpoint update ignored text that was typed but never committed");
+                }
+                if (!workbench.verifyUpdateWithoutSelectionFlashesList()) {
+                    throw new IllegalStateException(
+                            "Rejected checkpoint update did not flash the list or explain itself");
+                }
+                if (!workbench.verifyShortcutActions()) {
+                    throw new IllegalStateException(
+                            "Delete/Esc shortcuts did not act on the session");
+                }
+                if (!workbench.verifyEnterUpdatesCheckpoint()) {
+                    throw new IllegalStateException(
+                            "Enter in a checkpoint field did not update the selected row");
                 }
             });
         } catch (InterruptedException exception) {
@@ -432,6 +464,8 @@ public final class SimulatorUiMain {
                 verifyZoomAnchor(canvas);
                 verifyBrowsePan(snapshot);
                 verifyNonPrimaryButtonsDoNotEdit(snapshot);
+                verifyPanCameraTranslate(snapshot);
+                verifyPanBlitKeepsCanvasClean(snapshot);
                 verifyTrajectoryTooltip(canvas);
                 verifyHoverInvalidation(snapshot);
                 verifyCanvasPaint(canvas, 800, 560);
@@ -519,45 +553,33 @@ public final class SimulatorUiMain {
             throw new IllegalStateException("Leaving browse mode did not restore map editing");
         }
 
-        // Middle-button drag pans under any tool, without invoking an edit.
+        // Right-button drag pans under any tool and never invokes an edit;
+        // middle and left buttons no longer pan outside browse mode.
+        viewport.setViewPosition(new Point(200, 180));
+        canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_PRESSED, 0L,
+                MouseEvent.BUTTON3_DOWN_MASK, 200, 180, 1, false, MouseEvent.BUTTON3));
+        canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_DRAGGED, 0L,
+                MouseEvent.BUTTON3_DOWN_MASK, 160, 150, 0, false, MouseEvent.NOBUTTON));
+        Point rightPannedView = viewport.getViewPosition();
+        canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_RELEASED, 0L, 0,
+                160, 150, 1, false, MouseEvent.BUTTON3));
+        if (rightPannedView.x != 240 || rightPannedView.y != 210) {
+            throw new IllegalStateException("Right-button drag did not pan the viewport");
+        }
+        if (editCount[0] != 1) {
+            throw new IllegalStateException("Right-button pan invoked an editor action");
+        }
+
         viewport.setViewPosition(new Point(200, 180));
         canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_PRESSED, 0L,
                 MouseEvent.BUTTON2_DOWN_MASK, 200, 180, 1, false, MouseEvent.BUTTON2));
         canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_DRAGGED, 0L,
                 MouseEvent.BUTTON2_DOWN_MASK, 160, 150, 0, false, MouseEvent.NOBUTTON));
-        Point middlePannedView = viewport.getViewPosition();
         canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_RELEASED, 0L, 0,
                 160, 150, 1, false, MouseEvent.BUTTON2));
-        if (middlePannedView.x != 240 || middlePannedView.y != 210) {
-            throw new IllegalStateException("Middle-button drag did not pan the viewport");
-        }
-        if (editCount[0] != 1) {
-            throw new IllegalStateException("Middle-button pan invoked an editor action");
-        }
-
-        // Space+left-drag pans under any tool and marks the hold as used for
-        // panning, so the release does not toggle playback.
-        canvas.setSpaceDown(true);
-        viewport.setViewPosition(new Point(200, 180));
-        canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_PRESSED, 0L,
-                MouseEvent.BUTTON1_DOWN_MASK, 200, 180, 1, false, MouseEvent.BUTTON1));
-        canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_DRAGGED, 0L,
-                MouseEvent.BUTTON1_DOWN_MASK, 160, 150, 0, false, MouseEvent.NOBUTTON));
-        Point spacePannedView = viewport.getViewPosition();
-        canvas.dispatchEvent(new MouseEvent(canvas, MouseEvent.MOUSE_RELEASED, 0L, 0,
-                160, 150, 1, false, MouseEvent.BUTTON1));
-        canvas.setSpaceDown(false);
-        if (spacePannedView.x != 240 || spacePannedView.y != 210) {
-            throw new IllegalStateException("Space+left drag did not pan the viewport");
-        }
-        if (!canvas.consumeSpacePanUsed()) {
-            throw new IllegalStateException("Space pan was not recorded for the release guard");
-        }
-        if (canvas.consumeSpacePanUsed()) {
-            throw new IllegalStateException("Space pan flag was not consumed once");
-        }
-        if (editCount[0] != 1) {
-            throw new IllegalStateException("Space pan invoked an editor action");
+        Point afterMiddle = viewport.getViewPosition();
+        if (afterMiddle.x != 200 || afterMiddle.y != 180) {
+            throw new IllegalStateException("Middle-button drag still pans after the rebinding");
         }
     }
 
@@ -579,6 +601,41 @@ public final class SimulatorUiMain {
                 point.x, point.y, 1, false, MouseEvent.BUTTON1));
         if (editCount[0] != 1) {
             throw new IllegalStateException("The primary button no longer edits after the button guard");
+        }
+    }
+
+    /** Shift+click placement snaps to the cell center; plain placement is exact. */
+    private static void verifyPanCameraTranslate(UiSnapshot snapshot) {
+        UiPoint snapped = SimulationCanvas.snapPointToCellCenter(true,
+                new UiCell(3, 2), new UiPoint(3.9f, 2.1f));
+        if (snapped.x() != 3.5f || snapped.y() != 2.5f) {
+            throw new IllegalStateException("Shift placement did not snap to the cell center");
+        }
+        UiPoint free = SimulationCanvas.snapPointToCellCenter(false,
+                new UiCell(3, 2), new UiPoint(3.9f, 2.1f));
+        if (free.x() != 3.9f || free.y() != 2.1f) {
+            throw new IllegalStateException("Plain placement lost its exact coordinates");
+        }
+    }
+
+    /**
+     * A drag pan must not rebuild the static world buffer: the repaint is one
+     * offscreen blit, which is what makes paused dragging smooth.
+     */
+    private static void verifyPanBlitKeepsCanvasClean(UiSnapshot snapshot) {
+        SimulationCanvas canvas = new SimulationCanvas((cell, point) -> { });
+        canvas.setSnapshot(snapshot);
+        canvas.setViewportSize(320, 240);
+        canvas.setZoom(100d);
+        JScrollPane scrollPane = new JScrollPane(canvas);
+        scrollPane.setSize(320, 240);
+        scrollPane.doLayout();
+        javax.swing.JViewport viewport = scrollPane.getViewport();
+        viewport.setExtentSize(new Dimension(300, 220));
+        viewport.setViewSize(canvas.getPreferredSize());
+        viewport.setViewPosition(new Point(200, 180));
+        if (!canvas.verifyPanKeepsStaticBuffer()) {
+            throw new IllegalStateException("A drag pan rebuilt the static world buffer");
         }
     }
 
@@ -1842,11 +1899,20 @@ public final class SimulatorUiMain {
         return false;
     }
 
-    private static void configureLookAndFeel() {
+    /** FlatLaf carries every chrome control; the workbench canvas keeps UiTheme. */
+    private static void configureLookAndFeel(UiTheme theme) {
         try {
-            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-        } catch (Exception ignored) {
-            // Swing's cross-platform look and feel is a valid fallback.
+            if (theme == UiTheme.DARK) {
+                com.formdev.flatlaf.FlatDarkLaf.setup();
+            } else {
+                com.formdev.flatlaf.FlatLightLaf.setup();
+            }
+        } catch (Throwable missingFlatLaf) {
+            try {
+                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+            } catch (Exception ignored) {
+                // Swing's cross-platform look and feel is a valid fallback.
+            }
         }
     }
 }

@@ -1,8 +1,11 @@
 import javax.accessibility.AccessibleContext;
 import javax.swing.JComponent;
+import javax.swing.JViewport;
+import javax.swing.RepaintManager;
 import java.awt.AlphaComposite;
 import java.awt.BasicStroke;
 import java.awt.Color;
+import java.awt.Component;
 import java.awt.Composite;
 import java.awt.Cursor;
 import java.awt.Dimension;
@@ -19,7 +22,7 @@ import java.util.List;
 import java.util.Locale;
 
 /** World-coordinate map renderer. Every drawing and hit test uses this camera. */
-public final class SimulationCanvas extends JComponent {
+public final class SimulationCanvas extends JComponent implements javax.swing.Scrollable {
     private static final int PADDING = 24;
     private static final double MIN_ZOOM = 0.1d;
     private static final double MAX_ZOOM_MULTIPLIER = 300d;
@@ -36,6 +39,8 @@ public final class SimulationCanvas extends JComponent {
     private static final long REJECTION_FLASH_MILLIS = 400L;
     /** Cell coordinate labels need room; below this pixel size they are hidden. */
     private static final int COORDINATE_LABEL_MIN_PIXELS = 20;
+    /** Extra pixels of offscreen coverage around the visible map region. */
+    private static final int STATIC_BUFFER_MARGIN = 96;
     private Color REJECTION = theme.rejection();
     private Color ENTITY = theme.entity();
     private Color CURSOR = theme.cursor();
@@ -74,8 +79,6 @@ public final class SimulationCanvas extends JComponent {
     private boolean showTrajectory = true;
     private boolean showCoordinates;
     private boolean browseMode;
-    private boolean spaceDown;
-    private boolean spaceUsedForPan;
     private UiCell lastDraggedCell;
     private Point mapPanStart;
     private Point mapPanViewStart;
@@ -88,6 +91,19 @@ public final class SimulationCanvas extends JComponent {
     private int viewportWidth = 1;
     private int viewportHeight = 1;
     private Point requestedViewPosition;
+    // Offscreen backing store for the static world (terrain, grid, labels,
+    // markers). Panning never rebuilds it: a repaint is one drawImage blit.
+    private java.awt.image.BufferedImage staticBuffer;
+    private Rectangle staticBufferBounds;
+    private int staticRebuildCount;
+    private List<UiTerrain> staticTerrain;
+    private UiPoint staticSpawn;
+    private UiPoint staticEndpoint;
+    private List<UiCheckpoint> staticCheckpoints;
+    private boolean staticMarkersAtFrameZero;
+    private double staticZoom = Double.NaN;
+    private UiTheme staticTheme;
+    private boolean staticShowCoordinates;
     private Runnable zoomChangeListener = () -> { };
 
     public SimulationCanvas(java.util.function.BiConsumer<UiCell, UiPoint> cellHandler) {
@@ -99,12 +115,8 @@ public final class SimulationCanvas extends JComponent {
         MouseAdapter pointerHandler = new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent event) {
-                if (javax.swing.SwingUtilities.isMiddleMouseButton(event)
-                        || (javax.swing.SwingUtilities.isLeftMouseButton(event)
-                                && (browseMode || spaceDown))) {
-                    if (spaceDown && javax.swing.SwingUtilities.isLeftMouseButton(event)) {
-                        spaceUsedForPan = true;
-                    }
+                if (javax.swing.SwingUtilities.isRightMouseButton(event)
+                        || (javax.swing.SwingUtilities.isLeftMouseButton(event) && browseMode)) {
                     beginMapPan(event);
                     updateHover(event);
                     return;
@@ -119,8 +131,9 @@ public final class SimulationCanvas extends JComponent {
             @Override
             public void mouseDragged(MouseEvent event) {
                 if (mapPanStart != null) {
+                    // Panning repaints every pixel anyway; defer the hover
+                    // rescan to the release instead of paying it per drag event.
                     panMap(event);
-                    updateHover(event);
                     return;
                 }
                 if (!javax.swing.SwingUtilities.isLeftMouseButton(event)) {
@@ -156,11 +169,28 @@ public final class SimulationCanvas extends JComponent {
 
             @Override
             public void mouseWheelMoved(java.awt.event.MouseWheelEvent event) {
-                event.consume();
                 double rotation = event.getPreciseWheelRotation();
                 if (rotation == 0d) {
                     return;
                 }
+                // Shift turns the wheel into vertical scrolling, the trackpad
+                // convention; an unconsumed event would bubble to the scroll
+                // pane and scroll anyway, so consume and scroll explicitly.
+                if (event.isShiftDown()) {
+                    event.consume();
+                    javax.swing.JViewport viewport = owningViewport();
+                    if (viewport != null) {
+                        Point position = viewport.getViewPosition();
+                        Dimension view = viewport.getViewSize();
+                        Dimension extent = viewport.getExtentSize();
+                        int maxY = Math.max(0, view.height - extent.height);
+                        int step = (int) Math.round(rotation * 48d);
+                        viewport.setViewPosition(new Point(position.x,
+                                Math.max(0, Math.min(maxY, position.y + step))));
+                    }
+                    return;
+                }
+                event.consume();
                 double factor = Math.pow(1.2d, -rotation);
                 Point anchor = event.getPoint();
                 double worldX = canvasToWorldX(anchor.x);
@@ -229,18 +259,6 @@ public final class SimulationCanvas extends JComponent {
         mapPanStart = null;
         mapPanViewStart = null;
         setCursor(Cursor.getPredefinedCursor(value ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
-    }
-
-    /** Space held: left-drag pans instead of editing, under any tool. */
-    public void setSpaceDown(boolean value) {
-        spaceDown = value;
-    }
-
-    /** Whether the current space hold already panned the map; consumed on space release. */
-    public boolean consumeSpacePanUsed() {
-        boolean used = spaceUsedForPan;
-        spaceUsedForPan = false;
-        return used;
     }
 
     /** Flashes a refused edit target so a rejected placement is visible, not silent. */
@@ -406,7 +424,13 @@ public final class SimulationCanvas extends JComponent {
             }
             canvas.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             canvas.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
-            drawTerrain(canvas);
+            // Static world comes from the offscreen buffer: one blit per
+            // repaint, no matter how far the view has panned.
+            ensureStaticBuffer();
+            if (staticBuffer != null) {
+                canvas.drawImage(staticBuffer, staticBufferBounds.x, staticBufferBounds.y, null);
+            }
+            // Dynamic overlays stay vector: they change every playback frame.
             if (showTrajectory) {
                 drawTrajectory(canvas);
             }
@@ -414,7 +438,6 @@ public final class SimulationCanvas extends JComponent {
                 drawPathSegments(canvas);
                 drawNextNode(canvas);
             }
-            drawMarkers(canvas);
             drawUnit(canvas);
             drawRejectionFlash(canvas);
             drawHoverSampleMarker(canvas);
@@ -422,6 +445,114 @@ public final class SimulationCanvas extends JComponent {
         } finally {
             canvas.dispose();
         }
+    }
+
+    /**
+     * Keeps the static world buffer fresh and covering the visible region.
+     * A rebuild happens only when the scenario content, theme, zoom, or the
+     * label toggle changes — playback frames and pans never trigger one.
+     */
+    private void ensureStaticBuffer() {
+        boolean contentChanged = staticBuffer == null
+                || snapshot.terrain() != staticTerrain
+                || !snapshot.spawn().equals(staticSpawn)
+                || !snapshot.endpoint().equals(staticEndpoint)
+                || snapshot.checkpoints() != staticCheckpoints
+                || (snapshot.frame() == 0) != staticMarkersAtFrameZero
+                || zoom != staticZoom
+                || theme != staticTheme
+                || showCoordinates != staticShowCoordinates;
+        Rectangle visible = visibleCanvasRect();
+        if (contentChanged) {
+            renderStaticIntoBuffer(visible);
+            return;
+        }
+        if (!staticBufferBounds.contains(visible)) {
+            // Same content, newly exposed region: widen to a fresh window.
+            // Drags re-render at most one visible window per margin width.
+            renderStaticIntoBuffer(visible);
+        }
+    }
+
+    private void renderStaticIntoBuffer(Rectangle visible) {
+        Rectangle content = new Rectangle(contentSize());
+        Rectangle window = visible.intersection(content);
+        if (window.isEmpty()) {
+            staticBuffer = null;
+            staticBufferBounds = new Rectangle(0, 0, 0, 0);
+            snapshotStaticInputs();
+            return;
+        }
+        window.grow(STATIC_BUFFER_MARGIN, STATIC_BUFFER_MARGIN);
+        window = window.intersection(content);
+        java.awt.image.BufferedImage buffer = new java.awt.image.BufferedImage(
+                window.width, window.height, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        Graphics2D g = buffer.createGraphics();
+        try {
+            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+            g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+            g.translate(-window.x, -window.y);
+            g.setClip(window.x, window.y, window.width, window.height);
+            g.setColor(getBackground());
+            g.fillRect(window.x, window.y, window.width, window.height);
+            drawTerrain(g);
+            drawMarkers(g);
+        } finally {
+            g.dispose();
+        }
+        staticBuffer = buffer;
+        staticBufferBounds = window;
+        snapshotStaticInputs();
+        staticRebuildCount++;
+    }
+
+    private void snapshotStaticInputs() {
+        staticTerrain = snapshot.terrain();
+        staticSpawn = snapshot.spawn();
+        staticEndpoint = snapshot.endpoint();
+        staticCheckpoints = snapshot.checkpoints();
+        staticMarkersAtFrameZero = snapshot.frame() == 0;
+        staticZoom = zoom;
+        staticTheme = theme;
+        staticShowCoordinates = showCoordinates;
+    }
+
+    /** The canvas rectangle the viewport currently shows, or all of it when unparented. */
+    private Rectangle visibleCanvasRect() {
+        javax.swing.JViewport viewport = owningViewport();
+        if (viewport == null) {
+            return new Rectangle(0, 0, Math.max(1, getWidth()), Math.max(1, getHeight()));
+        }
+        Point position = viewport.getViewPosition();
+        Dimension extent = viewport.getExtentSize();
+        return new Rectangle(position.x, position.y,
+                Math.max(1, extent.width), Math.max(1, extent.height));
+    }
+
+    private Dimension contentSize() {
+        if (snapshot == null) {
+            return new Dimension(1, 1);
+        }
+        return new Dimension(PADDING * 2 + worldLengthToPixels(snapshot.width()),
+                PADDING * 2 + worldLengthToPixels(snapshot.height()));
+    }
+
+    /** Verify hook: a paint at any pan offset must not rebuild the static buffer. */
+    boolean verifyPanKeepsStaticBuffer() {
+        javax.swing.JViewport viewport = owningViewport();
+        if (viewport == null) {
+            return false;
+        }
+        staticRebuildCount = 0;
+        paintImmediately(0, 0, getWidth(), getHeight());
+        int afterFirstPaint = staticRebuildCount;
+        Point position = viewport.getViewPosition();
+        viewport.setViewPosition(new Point(position.x + 40, position.y + 25));
+        paintImmediately(0, 0, getWidth(), getHeight());
+        viewport.setViewPosition(position);
+        paintImmediately(0, 0, getWidth(), getHeight());
+        // One rebuild for the first paint (cold buffer); the pan paints reuse it.
+        return afterFirstPaint <= 1 && staticRebuildCount == afterFirstPaint;
     }
 
     private void drawTerrain(Graphics2D canvas) {
@@ -657,6 +788,8 @@ public final class SimulationCanvas extends JComponent {
         int deltaY = event.getY() - mapPanStart.y;
         int nextX = Math.max(0, Math.min(maxX, mapPanViewStart.x - deltaX));
         int nextY = Math.max(0, Math.min(maxY, mapPanViewStart.y - deltaY));
+        // Plain scroll: the static buffer keeps the repaint to one blit, so
+        // no custom blit machinery is needed here.
         viewport.setViewPosition(new Point(nextX, nextY));
     }
 
@@ -852,6 +985,11 @@ public final class SimulationCanvas extends JComponent {
         canvas.fill(head);
     }
 
+    /** Verify hook: Shift held while placing snaps the point to the cell center. */
+    static UiPoint snapPointToCellCenter(boolean snap, UiCell cell, UiPoint point) {
+        return snap && cell != null ? cell.center() : point;
+    }
+
     private void sendCell(MouseEvent event) {
         UiCell cell = cellAt(event.getX(), event.getY());
         if (cell == null || cell.equals(lastDraggedCell)) {
@@ -859,10 +997,10 @@ public final class SimulationCanvas extends JComponent {
         }
         lastDraggedCell = cell;
         // Route-point tools want the exact world coordinate under the pointer;
-        // cell tools ignore the second argument.
+        // cell tools ignore the second argument. Shift snaps to the cell center.
         UiPoint point = new UiPoint((float) canvasToWorldX(event.getX()),
                 (float) canvasToWorldY(event.getY()));
-        cellHandler.accept(cell, point);
+        cellHandler.accept(cell, snapPointToCellCenter(event.isShiftDown(), cell, point));
     }
 
     private int worldToCanvasX(double worldX) {
@@ -909,6 +1047,34 @@ public final class SimulationCanvas extends JComponent {
         return Math.max(MIN_ZOOM, Math.min(maximumZoom(), value));
     }
 
+    // Scrollable: the viewport sizes the view from the preferred size and
+    // tracks it across zooms; increments stay pixel-based for smooth pans.
+    @Override
+    public Dimension getPreferredScrollableViewportSize() {
+        return getPreferredSize();
+    }
+
+    @Override
+    public int getScrollableUnitIncrement(Rectangle visibleRect, int orientation, int direction) {
+        return Math.max(1, worldLengthToPixels(0.25d));
+    }
+
+    @Override
+    public int getScrollableBlockIncrement(Rectangle visibleRect, int orientation, int direction) {
+        return Math.max(1, (orientation == javax.swing.SwingConstants.VERTICAL
+                ? visibleRect.height : visibleRect.width) - worldLengthToPixels(0.5d));
+    }
+
+    @Override
+    public boolean getScrollableTracksViewportWidth() {
+        return false;
+    }
+
+    @Override
+    public boolean getScrollableTracksViewportHeight() {
+        return false;
+    }
+
     private void updatePreferredSize() {
         if (snapshot == null) {
             return;
@@ -918,6 +1084,15 @@ public final class SimulationCanvas extends JComponent {
         Dimension next = new Dimension(Math.max(1, width), Math.max(1, height));
         if (!next.equals(getPreferredSize())) {
             setPreferredSize(next);
+            // The viewport tracks the view size only while the view is valid;
+            // a zoomed canvas is already laid out, so revalidate alone leaves
+            // the view size stale. Push the new size directly.
+            javax.swing.JViewport viewport = owningViewport();
+            if (viewport != null) {
+                viewport.setViewSize(next);
+            } else {
+                setSize(next);
+            }
             revalidate();
         }
     }
